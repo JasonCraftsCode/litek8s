@@ -5781,26 +5781,69 @@ manifiestos de Fedora tienen los siguientes valores SHA-256.
 - 1182 `/var/tmp/lk-nodeexpand-off.jNaJ7fKx/CONTENTS.sha256`
   `71b9eb3f30dcfaa13e3f5b0c69cb095823f48be16696e8aeccbcb13c4e1e5938`
 
+### Credenciales proyectadas y propiedad de archivos
+
+Los casos 172, 179 y 189 requieren la misma opción alfa que 12 casos de
+almacenamiento con ConfigMaps, Secrets y archivos de la API descendente,
+directos y proyectados. Los 159 informes de CI no especifican el resultado
+de ninguno. La opción no existía en v1.33.13 y [está desactivada por defecto en v1.37](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/features/kube_features.go#L1366-L1368).
+El [servidor de API](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/api/pod/util.go#L1657-L1703)
+descarta esos campos en los Pods nuevos cuando está desactivada. El
+[nodo](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/volume/projected/projected.go#L472-L486)
+también debe respetar la prioridad de `user` de cada elemento sobre
+`defaultUser`. El filtro de `9fc6a068` distingue estos casos del 178.
+
+La revisión detectó otro problema con la propiedad ordinaria de los
+archivos del Pod. Para un único UID efectivo el [escritor nativo](../../../src/kube/agent/volumes.rs)
+publicaba las credenciales privadas con modo 0644 en lugar de 0600.
+En `c43045b0` crun y containerd aplican las mismas reglas a tokens,
+archivos PodCertificate y ClusterTrustBundles, incluido 0640 con fsGroup.
+Un agente en proceso con un entorno de ejecución simulado comprobó cinco
+archivos al publicarlos y tras la rotación de las anclas de confianza.
+Pasaron las 33 pruebas de Rust. Los 15 casos opcionales siguen sin crédito.
+
+### Ruta de preparación CSI durante la ampliación en el nodo
+
+El caso 1186 tiene 44 éxitos históricos en CI. Tanto [v1.33.13](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/storage/csimock/csi_volume_expansion.go#L659-L668)
+como [v1.37.3](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_volume_expansion.go#L938-L951)
+rechazan una ruta de preparación vacía. La [prueba actual](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_volume_expansion.go#L185-L204)
+solicita el borrado sin esperar a que termine el primer Pod.
+
+En Fedora con `cedd528a`, auxiliar `4d7777ef`, semilla 137003 y un proceso,
+ambos UID de Pod llegaron a Running en `lk2` con el mismo PVC, dispositivo
+e inodo. El controlador solicitó la ampliación en el nodo, que terminó
+1,948 segundos antes del primer evento de borrado. El PV alcanzó 6Gi en
+la versión de recurso 339 y el PVC alcanzó 6Gi sin condiciones pendientes
+en la 344. La traza de NodeExpandVolume capturó 103 de los 160 bytes de
+la ruta. La ruta completa coincidió con el registro, el sistema de archivos
+y las llamadas de preparación, publicación y retirada. Ambos montajes se
+publicaron y liberaron.
+
+El controlador de pruebas, Ginkgo, el verificador en vivo y JUnit estricto
+terminaron con código 0. Se verificaron la desconexión, el borrado, la
+retirada de la política y la liberación de las máquinas y los 11 puertos.
+En Fedora `/var/tmp/lk-stagepath.esI7lW9H/CONTENTS.sha256` cubre 336 entradas.
+SHA-256 `c52f3f247dc906e2a692b9fd1eef02258db829126b533ff824112e0448e671e6`.
+
 ### Punto de control
 
-**1.368 candidatos de litek8s, 1.198 revisiones activas, 178 exclusiones pendientes de confirmación y 0 casos abiertos.**
-De los 620 éxitos de la campaña, 113 coinciden con los 861
+**1.369 candidatos de litek8s, 1.197 revisiones activas, 178 exclusiones pendientes de confirmación y 0 casos abiertos.**
+De los 621 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
-casos iniciales, 401 tienen éxitos nuevos y 1.376 una decisión de alcance.
+casos iniciales, 402 tienen éxitos nuevos y 1.375 una decisión de alcance.
 Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 
 | Ruta | Con éxito | Sin éxito | Total |
 | --- | ---: | ---: | ---: |
 | Integrada | 1.063 | 125 | 1.188 |
-| Ampliada | 305 | 51 | 356 |
-| Subtotal planificado | 1.368 | 176 | 1.544 |
+| Ampliada | 306 | 50 | 356 |
+| Subtotal planificado | 1.369 | 175 | 1.544 |
 | Revisión | 0 | 1.200 | 1.200 |
 
 De los 1.219 casos reabiertos, diez pasaron con el proxy externo y
-once con el auxiliar CSI. Siguen en revisión 24 de los 31 fallos P0.
+doce con el auxiliar CSI. Siguen en revisión 24 de los 31 fallos P0.
 Los 23 casos B18 previamente abiertos cuentan ahora con éxitos
 integrados verificados en `300eaf6d`.
 
-**Siguiente lote.** Comprobar 1186 con el gancho que rechaza la ausencia
-de la ruta de preparación. El borrado no espera a que termine el primer
-Pod. Verificar el orden de publicación y liberación de cada UID.
+**Siguiente lote.** Comprobar 1191–1193 con errores de ampliación en el nodo.
+Distinguir el tamaño asignado de la solicitud reducida y la capacidad confirmada.

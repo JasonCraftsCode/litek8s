@@ -5416,25 +5416,65 @@ are recorded below.
 - 1182 `/var/tmp/lk-nodeexpand-off.jNaJ7fKx/CONTENTS.sha256`
   `71b9eb3f30dcfaa13e3f5b0c69cb095823f48be16696e8aeccbcb13c4e1e5938`
 
+### Projected credentials and file ownership
+
+Cases 172, 179 and 189 exercise the same alpha gate as 12 storage
+cases covering direct and projected ConfigMaps, Secrets and downward
+API files. All 159 CI reports show unspecified outcomes for each. The gate was
+absent in v1.33.13 and [defaults off in v1.37](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/features/kube_features.go#L1366-L1368).
+The [API server](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/api/pod/util.go#L1657-L1703)
+drops the overrides on new Pods with the gate off. The [worker](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/volume/projected/projected.go#L472-L486)
+must also support item `user` taking precedence over `defaultUser`.
+The setup filter in `9fc6a068` distinguishes these from case 178.
+
+This audit exposed a separate issue with ordinary Pod ownership.
+For a single effective UID the [native writer](../../src/kube/agent/volumes.rs)
+published the private credential bundle as 0644 instead of 0600.
+In `c43045b0` crun and containerd use the same ownership rules for
+tokens, PodCertificate files and ClusterTrustBundles, including 0640
+with fsGroup. An in-process agent with a recording runtime checked
+five files on publication and after trust rotation. All 33 focused
+Rust tests passed. This leaves all 15 opt-in cases uncredited.
+
+### CSI staging path during node expansion
+
+Case 1186 has 44 archived CI passes. Both [v1.33.13](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/storage/csimock/csi_volume_expansion.go#L659-L668)
+and [v1.37.3](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_volume_expansion.go#L938-L951)
+reject an empty staging path. The [current test](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_volume_expansion.go#L185-L204)
+requests deletion without waiting for the first Pod to terminate.
+
+On Fedora with `cedd528a`, helper `4d7777ef`, seed 137003 and one worker,
+both Pod UIDs reached Running on `lk2` with the same PVC, device and
+inode. Controller expansion required node expansion, which succeeded
+1.948 seconds before the first deletion event. The PV reached 6Gi at
+resource version 339 and the PVC reached 6Gi with clear conditions at
+344. The trace captured 103 of 160 staging path bytes in NodeExpandVolume.
+The complete path matched the journal, filesystem and stage, publish
+and unstage calls. Both mounts were published and released.
+
+Driver, Ginkgo, live checker and strict JUnit exited 0. Detach, deletion,
+policy removal and release of the guests and all 11 ports were verified.
+Fedora `/var/tmp/lk-stagepath.esI7lW9H/CONTENTS.sha256` covers 336 entries.
+SHA-256 `c52f3f247dc906e2a692b9fd1eef02258db829126b533ff824112e0448e671e6`.
+
 ### Checkpoint
 
-**1,368 litek8s candidates, 1,198 active reviews, 178 exclusions awaiting confirmation and 0 open cases.**
-Of 620 campaign passes, 113 overlap the 861 credited
+**1,369 litek8s candidates, 1,197 active reviews, 178 exclusions awaiting confirmation and 0 open cases.**
+Of 621 campaign passes, 113 overlap the 861 credited
 [historical passes](../../compat/NONCONFORMANCE.md). Of the original
-1,777 cases, 401 have new passes and 1,376 have scope decisions.
+1,777 cases, 402 have new passes and 1,375 have scope decisions.
 These figures span revisions. No full sweep ran.
 
 | Route | With a pass | Without a pass | Total |
 | --- | ---: | ---: | ---: |
 | Bundled | 1,063 | 125 | 1,188 |
-| Extended | 305 | 51 | 356 |
-| Planned subtotal | 1,368 | 176 | 1,544 |
+| Extended | 306 | 50 | 356 |
+| Planned subtotal | 1,369 | 175 | 1,544 |
 | Review | 0 | 1,200 | 1,200 |
 
-Of 1,219 reopened cases, ten passed with the external proxy and eleven
+Of 1,219 reopened cases, ten passed with the external proxy and twelve
 with the CSI helper. Of 31 P0 failures, 24 remain under review. All 23
 previously open B18 cases now have verified bundled passes on `300eaf6d`.
 
-**Next batch.** Check 1186 with the hook that rejects a missing staging
-path. Deletion does not wait for the first Pod to terminate. Verify the
-order of publication and release for each UID.
+**Next batch.** Check 1191–1193 with node expansion errors. Track the
+allocated size separately from the reduced request and confirmed capacity.
