@@ -5188,24 +5188,54 @@ replacement unchanged. The same patch to the current name set
 `attached=true`. Retain per-attachment names. This control gives no
 upstream credit for any of the five cases.
 
+### CSI capacity recovery
+
+The [v1.33.13 tests](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/storage/csimock/csi_storage_capacity.go#L60-L72)
+also cover all three binding variants. Each has 44 archived CI passes.
+The [v1.37.3 checks](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_storage_capacity.go#L252-L282)
+can accept an incomplete watch without checking the annotation. Require
+a complete trace of `volume.kubernetes.io/selected-node` by claim UID
+and resource version through deletion.
+
+Three independent runs on Fedora used `cedd528a` with the [mount helper](#embedded-csi-mock-with-a-disposable-filesystem)
+from `4d7777ef`, seed 137003 and one worker. Both watches agreed on all
+UIDs and resource versions. Each first CreateVolume returned
+`ResourceExhausted`. Each retry succeeded and the Pod reached Running.
+The source, publish target and consumer had matching mount identities.
+
+| Profile | ID | PVC watch | Driver / checker |
+| --- | --- | --- | --- |
+| E-mock-hook | 1234 | Immediate binding, 12 events. No node annotation. | 0 / 0 |
+| E-mock-hook | 1235 | Late binding without topology, 12 events. Selected lk1 at version 537 and retained it through deletion. | 0 / 0 |
+| E-mock-hook | 1236 | Late binding with topology, 14 events. Selected lk1 at 821, cleared at 827, selected lk1 again at 828. | 0 / 0 |
+
+Rescheduling in 1236 did not require a different final node. All three
+passed Ginkgo and strict JUnit checks. Deletion succeeded, including
+two successful DeleteVolume calls each for 1234 and 1236. The policies,
+guests and 11 fixture ports were released. Fedora
+`/var/tmp/lk-capacity.b1ChTXby/CONTENTS.sha256` covers 574 entries.
+SHA-256 `5f322ca8085ea785aa1400c07058e0a611bdbde77d0931f3b848039ce9c184f1`.
+
 ### Checkpoint
 
-**1,338 litek8s candidates, 1,205 active reviews, 178 exclusions awaiting confirmation and 23 unverified B18 cases.**
-Of 590 campaign passes, 113 overlap the 861 credited
+**1,341 litek8s candidates, 1,202 active reviews, 178 exclusions awaiting confirmation and 23 unverified B18 cases.**
+Of 593 campaign passes, 113 overlap the 861 credited
 [historical passes](../../compat/NONCONFORMANCE.md). Of the original
-1,777 cases, 371 have new passes and 1,383 have scope decisions.
+1,777 cases, 374 have new passes and 1,380 have scope decisions.
 These figures span revisions. No full sweep ran.
 
 | Route | With a pass | Without a pass | Total |
 | --- | ---: | ---: | ---: |
 | Bundled | 1,040 | 148 | 1,188 |
-| Extended | 298 | 58 | 356 |
-| Planned subtotal | 1,338 | 206 | 1,544 |
+| Extended | 301 | 55 | 356 |
+| Planned subtotal | 1,341 | 203 | 1,544 |
 | Review | 0 | 1,200 | 1,200 |
 
-Of 1,219 reopened cases, ten passed with the external proxy and four
+Of 1,219 reopened cases, ten passed with the external proxy and seven
 with the CSI helper. Of 31 P0 failures, 24 remain under review. The
 23 B18 cases remain outside both queues.
 
-**Next batch.** Verify CSI capacity recovery in 1234–1236. Check the
-call sequence, mount and complete selected-node annotation history.
+**Next batch.** Pilot 1215 and 1216 with the CSI helper. After a
+NodeUnstage error, verify that the second Pod stages the volume again
+and the last consumer releases it. Retain the call sequence and both
+Pod UIDs.

@@ -5532,25 +5532,56 @@ y dejó intacta la nueva conexión. El mismo parche dirigido al nombre
 vigente estableció `attached=true`. Se conserva el nombre único por
 conexión. Este control no acredita ninguno de los cinco casos.
 
+### Recuperación de capacidad CSI
+
+Las [pruebas de v1.33.13](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/storage/csimock/csi_storage_capacity.go#L60-L72)
+también cubren las tres variantes de vinculación. Cada una tiene 44 éxitos
+de CI archivados. Las [comprobaciones de v1.37.3](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_storage_capacity.go#L252-L282)
+pueden aceptar una observación incompleta sin verificar la anotación.
+Exija el historial completo de `volume.kubernetes.io/selected-node` por
+UID y versión de la solicitud hasta su eliminación.
+
+Tres ejecuciones independientes en Fedora usaron `cedd528a` con el
+[auxiliar de montaje](#simulador-csi-integrado-con-un-sistema-de-archivos-desechable)
+de `4d7777ef`, semilla 137003 y un ejecutor. Ambas observaciones
+coincidieron en todos los UID y versiones. La primera llamada CreateVolume
+de cada prueba devolvió `ResourceExhausted`. Cada reintento tuvo éxito y
+el Pod llegó a Running. La identidad del montaje coincidió en el origen,
+el destino de publicación y el consumidor.
+
+| Perfil | ID | Observación de PVC | Ejecutor / verificador |
+| --- | --- | --- | --- |
+| E-mock-hook | 1234 | Vinculación inmediata, 12 eventos. No se anotó ningún nodo. | 0 / 0 |
+| E-mock-hook | 1235 | Vinculación tardía sin topología, 12 eventos. Se seleccionó lk1 en la versión 537 y se conservó hasta el borrado. | 0 / 0 |
+| E-mock-hook | 1236 | Vinculación tardía con topología, 14 eventos. Se eligió lk1 en 821, se retiró en 827 y se volvió a elegir en 828. | 0 / 0 |
+
+La reprogramación en 1236 permitió elegir el mismo nodo. Los tres casos
+pasaron Ginkgo y JUnit estricto. La eliminación tuvo éxito, incluidas dos
+llamadas DeleteVolume correctas por caso en 1234 y 1236. Se liberaron las
+políticas, los invitados y los 11 puertos del entorno. En Fedora
+`/var/tmp/lk-capacity.b1ChTXby/CONTENTS.sha256` cubre 574 entradas.
+SHA-256 `5f322ca8085ea785aa1400c07058e0a611bdbde77d0931f3b848039ce9c184f1`.
+
 ### Punto de control
 
-**1.338 candidatos de litek8s, 1.205 revisiones activas, 178 exclusiones pendientes de confirmación y 23 casos B18 sin verificar.**
-De los 590 éxitos de la campaña, 113 coinciden con los 861
+**1.341 candidatos de litek8s, 1.202 revisiones activas, 178 exclusiones pendientes de confirmación y 23 casos B18 sin verificar.**
+De los 593 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
-casos iniciales, 371 tienen éxitos nuevos y 1.383 una decisión de alcance.
+casos iniciales, 374 tienen éxitos nuevos y 1.380 una decisión de alcance.
 Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 
 | Ruta | Con éxito | Sin éxito | Total |
 | --- | ---: | ---: | ---: |
 | Integrada | 1.040 | 148 | 1.188 |
-| Ampliada | 298 | 58 | 356 |
-| Subtotal planificado | 1.338 | 206 | 1.544 |
+| Ampliada | 301 | 55 | 356 |
+| Subtotal planificado | 1.341 | 203 | 1.544 |
 | Revisión | 0 | 1.200 | 1.200 |
 
 De los 1.219 casos reabiertos, diez pasaron con el proxy externo y
-cuatro con el auxiliar CSI. Siguen en revisión 24 de los 31 fallos P0.
+siete con el auxiliar CSI. Siguen en revisión 24 de los 31 fallos P0.
 Los 23 casos B18 quedan fuera de ambas colas.
 
-**Siguiente lote.** Comprobar la recuperación tras agotar la capacidad
-CSI en 1234–1236. Verificar la secuencia de llamadas, el montaje y el
-historial completo de la anotación de selección de nodo.
+**Siguiente lote.** Probar 1215 y 1216 con el auxiliar CSI. Tras un error
+de NodeUnstage, verificar que el segundo Pod vuelva a preparar el volumen
+y que el último consumidor lo libere. Conservar la secuencia de llamadas
+y los UID de ambos Pods.
