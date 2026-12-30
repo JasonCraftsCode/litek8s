@@ -5885,9 +5885,40 @@ An OS flag cannot supply label propagation. The remaining P0 failure
 under review is 1011. Force deletion still needs an independent device
 reservation until node cleanup succeeds.
 
+### Native NFS and iSCSI binding controls
+
+Both [1.33.13](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/storage/in_tree_volumes.go#L29-L35)
+and [1.37.3](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/in_tree_volumes.go#L29-L35)
+register these drivers. The latter separates NFS v3 and v4. All 104
+NFS cases had 22–44 historical passes each. All 159 reports were
+unspecified for each of the 61 iSCSI cases.
+
+On an isolated `23086f62` API server, five 1500Mi claims named matching
+static PVs. The hostPath filesystem pair bound. NFS and iSCSI each
+stayed Pending in filesystem and Block modes, with Available PVs and
+no claim references in two samples. The [local binder](../../src/kube/controllers/local_volume.rs)
+accepts local and hostPath sources. Neither network source has a CSI
+driver field. Two [worker tests](../../src/kube/agent/volumes.rs)
+also verified rejection of unsupported backing and inline sources.
+No network device or export was mounted in this control.
+
+- 1533 requires [external provisioning](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/volume_provisioning.go#L269-L337).
+  Supplying the missing provisioner role alone leaves binding and reclaim
+  unresolved. A client mount is unnecessary for that case.
+- [Static Block negatives and unused volumes](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/volumemode.go#L201-L255)
+  require binding before the mount assertion or a Running Pod. The
+  [timestamp cases](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/persistent_volumes.go#L255-L297)
+  2574 and 2575 also call the writer. Keep the dynamic rejection
+  controls 2328 and 2391 and the unclaimed timestamp 2577 credited.
+- The 76 subPath cases and the data, sharing and recovery checks need
+  actual native mounts. Reopen with client support, verified export or
+  device identity, recovery and teardown. A CSI substitution changes
+  the source under test. Keep the 165 per-case decisions and original
+  failures in the register.
+
 ### Checkpoint
 
-**1,377 litek8s candidates, 259 active reviews, 0 exclusions awaiting confirmation and 0 open cases.**
+**1,377 litek8s candidates, 94 active reviews, 0 exclusions awaiting confirmation and 0 open cases.**
 Of 629 campaign passes, 113 overlap the 861 credited
 [historical passes](../../compat/NONCONFORMANCE.md). Of the original
 1,777 cases, 410 have new passes and 1,367 have scope decisions.

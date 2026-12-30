@@ -6290,9 +6290,41 @@ fallo P0 que sigue en revisión es el 1011. El borrado forzado necesita
 una reserva independiente del dispositivo hasta completar la limpieza
 del nodo.
 
+### Controles de enlace de NFS e iSCSI nativos
+
+Tanto [1.33.13](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/storage/in_tree_volumes.go#L29-L35)
+como [1.37.3](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/in_tree_volumes.go#L29-L35)
+registran estos controladores. La segunda separa NFS v3 y v4. Los 104
+casos NFS tuvieron de 22 a 44 éxitos históricos cada uno. Los 159
+informes fueron indeterminados para cada uno de los 61 casos iSCSI.
+
+En un servidor de API aislado de `23086f62`, cinco solicitudes de 1500Mi
+indicaron PV estáticos compatibles. Se enlazó el par hostPath de sistema
+de archivos. NFS e iSCSI quedaron Pending tanto en modo de sistema de
+archivos como en Block, con PV Available y sin referencias a las
+solicitudes en dos muestras. El [controlador local](../../../src/kube/controllers/local_volume.rs)
+acepta fuentes local y hostPath. Ninguna fuente de red incluye el campo de
+controlador CSI. Dos [pruebas del agente](../../../src/kube/agent/volumes.rs)
+también verificaron el rechazo de fuentes sin soporte en PV y en línea.
+El control no montó dispositivos ni exportaciones de red.
+
+- El 1533 requiere [aprovisionamiento externo](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/volume_provisioning.go#L269-L337).
+  Añadir el rol ausente deja pendientes el enlace y la recuperación
+  del volumen. Ese caso no necesita montaje de cliente.
+- Los [casos negativos Block estáticos y los volúmenes sin uso](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/volumemode.go#L201-L255)
+  requieren enlace antes de comprobar el montaje o un Pod en ejecución.
+  Las [pruebas de marcas de tiempo](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/persistent_volumes.go#L255-L297)
+  2574 y 2575 también llaman al escritor. Conservar el crédito de los
+  rechazos dinámicos 2328 y 2391 y del PV sin solicitud del 2577.
+- Los 76 casos subPath y las comprobaciones de datos, uso compartido y
+  recuperación requieren montajes nativos reales. Reabrir con soporte
+  de cliente, identidad verificada de la exportación o dispositivo,
+  recuperación y limpieza. Sustituir por CSI cambia la fuente probada.
+  Conservar en el registro las 165 decisiones y los fallos originales.
+
 ### Punto de control
 
-**1.377 candidatos de litek8s, 259 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos abiertos.**
+**1.377 candidatos de litek8s, 94 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos abiertos.**
 De los 629 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
 casos iniciales, 410 tienen éxitos nuevos y 1.367 una decisión de alcance.
