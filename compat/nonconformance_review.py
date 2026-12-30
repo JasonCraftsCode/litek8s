@@ -95,6 +95,7 @@ def review(archive=None):
         if len({r[key] for r in reports}) != len(reports) or not reports:
             raise ValueError(f"empty or duplicate report {key}")
     groups = decisions(read("scope"), len(cases))
+    replays = decisions(read("replays"), len(cases))
     if len(cases) != len(history):
         raise ValueError("incomplete case history")
     if archive is not None:
@@ -120,14 +121,25 @@ def review(archive=None):
             if group:
                 raise ValueError(f"conflicting pass evidence for {i}")
             state = "candidate"
+        # A different fixture can pass while the original limitation still applies.
+        replay = replays.get(i)
+        if replay:
+            if not revision or not replay["config"].strip():
+                raise ValueError(f"missing pass evidence or replay configuration for {i}")
+            group = replay
         rows.append(dict(id=i, state=state, priority=case["priority"], profile=case["profile"],
                          assessed=case["assessed_outcome"], baseline=baseline,
-                         pass_revision=revision, **{f"ci_{k}": int(record[k]) for k in OUTCOMES},
+                         pass_revision=revision, pass_config=group.get("config", ""),
+                         **{f"ci_{k}": int(record[k]) for k in OUTCOMES},
                          reason=group.get("reason", ""), evidence=group.get("source", ""),
                          reopen=group.get("reopen", ""), requirement=case["requirement"],
                          source=case["source"], spec=case["spec"],
                          catalog_x86_64=case["x86_64"], catalog_revision=case["revision"],
                          catalog_note=case["note"]))
+    credited = {row["id"]: row["prior_scope"] for row in revisit(read("revisit"), rows)
+                if row["review_state"] == "credited"}
+    if credited != {i: replay["state"] for i, replay in replays.items()}:
+        raise ValueError("replay records must match the original scope of all credited reviews")
     return rows
 
 
@@ -174,6 +186,7 @@ def filter_plan(plan, rows, state):
                 raise ValueError(f"duplicate or unknown plan ID {item} in {step}")
             if row["state"] == state:
                 if (group["gate"] not in ("verify", "prepare") or not group["config"]
+                        or (row.get("pass_config") and group["config"] != row["pass_config"])
                         or group["selection"] == "review only" or group["catalog_profile"] != row["profile"]):
                     raise ValueError(f"review fixture for {item} in {step} before selecting it")
                 selected.append(item)

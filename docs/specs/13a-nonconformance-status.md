@@ -5061,22 +5061,52 @@ Private Fedora manifest `/var/tmp/lk-eproxy.JkTHAn31/CONTENTS.sha256`
 covers 313 entries. SHA-256
 `ad2dd284fe9e3ebb5483ce0889ed50df8cdec6902d47d676a412802e40a7a026`.
 
+### External kube-proxy v1.37.3
+
+Three separate upstream v1.37.3 selections passed on Fedora x86_64 with
+litek8s `cedd528a`, seed 137003 and one worker. All three disposable
+crun guests used `--service-dataplane=external`, direct API connections,
+iptables and Pod CIDR `10.42.0.0/16`. Install ipset 7.19 before startup.
+Verify exclusive Service ownership, rule sync and zero proxy restarts.
+
+| Profile | ID | Observed transition | Driver / checker |
+| --- | --- | --- | --- |
+| E-proxy-137 | 303 | Fixed-source UDP replies switched from 8080 to 9090 on the same backend. | 0 / 0 |
+| E-proxy-137 | 308 | UDP replies switched from `pod-server-1` to `pod-server-2`. | 0 / 0 |
+| E-proxy-137 | 448 | The serving, terminating local endpoint received ten TCP hostname requests. | 0 / 0 |
+
+Ginkgo, strict JUnit, summary and drain each exited 0 without skips.
+Proxy cleanup and guest teardown succeeded. Credit three external
+passes. The bundled UDP listener gap and S11 behavior remain unchanged.
+The [replay records](../../compat/nonconformance-replays-v1.37.3.csv)
+retain those original limitations. Use `pass_config` for the verified
+fixture. The plan filter rejects bundled replay and the older proxy.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Server | `c4ec205194047cc4ea60ca6e26ff21f1f578dc947ad953b8bdb04de3a394422c` |
+| Shim | `e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4` |
+| kube-proxy v1.37.3 | `d7b43ad09a18b5e32c92b804a33a3775d865bda1f09a8a2a56aee47844fcc1c7` |
+| Fedora `/var/tmp/lk-proxy137.r0NnGeUm/CONTENTS.sha256` (552 entries) | `fee63f427cfb5a99191a30d95d164c7b04391f088022fee62dc023216f8840e4` |
+
 ### Checkpoint
 
-**1,324 litek8s candidates, 1,219 active reviews, 178 exclusions awaiting confirmation and 23 unverified B18 cases.**
-Of 576 campaign passes, 113 overlap the 861 credited
+**1,327 litek8s candidates, 1,216 active reviews, 178 exclusions awaiting confirmation and 23 unverified B18 cases.**
+Of 579 campaign passes, 113 overlap the 861 credited
 [historical passes](../../compat/NONCONFORMANCE.md). Of the original
-1,777 cases, 357 have new passes and 1,397 have scope decisions.
+1,777 cases, 360 have new passes and 1,394 have scope decisions.
 These figures span revisions. No full sweep ran.
 
 | Route | With a pass | Without a pass | Total |
 | --- | ---: | ---: | ---: |
-| Bundled | 1,040 | 158 | 1,198 |
-| Extended | 284 | 62 | 346 |
-| Planned subtotal | 1,324 | 220 | 1,544 |
+| Bundled | 1,040 | 155 | 1,195 |
+| Extended | 287 | 62 | 349 |
+| Planned subtotal | 1,327 | 217 | 1,544 |
 | Review | 0 | 1,200 | 1,200 |
 
-**Next batch.** Verify 303, 308 and 448 with external kube-proxy.
-Keep the bundled proxy failures on record. Continue with CSI 1123,
-1124, 1212 and 1213, DRA 1011 and local volumes 2609–2615. Reopening
-adds zero passes. The 23 B18 cases remain outside both queues.
+Of 1,219 reopened cases, three passed with the external proxy and 28
+of 31 P0 failures remain under review. The 23 B18 cases remain outside
+both queues.
+
+**Next batch.** Verify the CSI mount in 1124, then 1123, 1212 and 1213.
+Check device ownership in 1011 and disposable disk lifecycle in 2609–2615.

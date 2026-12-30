@@ -240,17 +240,44 @@ class RegressionReview(unittest.TestCase):
 
     def test_udp_port_boundaries_do_not_hide_cluster_ip_coverage(self):
         rows = review.review()
-        for i in (303, 308, 334, 336, 337, 408, 412, 415, 416, 417, 421, 438):
+        for i in (334, 336, 337, 408, 412, 415, 416, 417, 421, 438):
             self.assertEqual(rows[i]["state"], "capability")
             self.assertEqual(rows[i]["assessed"], "failed")
             self.assertIn("UDP", rows[i]["reason"])
         for i in (305, 306, 307, 410, 413):
             self.assertEqual(rows[i]["state"], "candidate")
 
+    def test_reopened_service_passes_require_the_verified_external_proxy(self):
+        rows = review.review()
+        cases = [rows[i] for i in (303, 308, 448)]
+        for row in cases:
+            self.assertEqual(row["assessed"], "failed")
+            self.assertEqual(row["state"], "candidate")
+            self.assertEqual(row["pass_revision"], "cedd528a")
+            self.assertEqual(row["pass_config"], "E-proxy-137")
+            self.assertEqual(row["profile"], "bundled")
+        for row in cases[:2]:
+            self.assertIn("UDP", row["reason"])
+        group = dict(step="E65", selection="catalog", config="E-proxy-137", catalog_profile="bundled",
+                     gate="verify", count="3", ids="303,308,448")
+        self.assertEqual(review.filter_plan([group], cases, "candidate"), [group])
+        for config in ("B", "E-proxy"):
+            with self.subTest(config=config), self.assertRaises(ValueError):
+                review.filter_plan([dict(group, config=config)], cases, "candidate")
+
+    def test_replays_cannot_lose_the_fixture_or_replace_the_original_scope(self):
+        read = review.read
+        first, *others = read("replays")
+        for change in (None, dict(config=""), dict(state="fixture"), dict(ids="305")):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                records = others if change is None else [dict(first, **change), *others]
+                with patch.object(review, "read", lambda name: records if name == "replays" else read(name)):
+                    review.review()
+
     def test_peer_nodeport_policy_is_specific_to_pod_clients(self):
         row = review.review()[448]
         self.assertEqual(row["assessed"], "failed")
-        self.assertEqual(row["state"], "capability")
+        self.assertEqual(row["state"], "candidate")
         self.assertIn("TCP NodePort", row["reason"])
         self.assertIn("External peer traffic was refused", row["reason"])
         self.assertIn("S11", row["reopen"])

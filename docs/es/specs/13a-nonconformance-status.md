@@ -5400,22 +5400,55 @@ El manifiesto privado de Fedora `/var/tmp/lk-eproxy.JkTHAn31/CONTENTS.sha256`
 cubre 313 entradas. SHA-256
 `ad2dd284fe9e3ebb5483ce0889ed50df8cdec6902d47d676a412802e40a7a026`.
 
+### kube-proxy externo v1.37.3
+
+Tres selecciones independientes de Kubernetes v1.37.3 pasaron en Fedora
+x86_64 con litek8s `cedd528a`, semilla 137003 y un ejecutor. Los tres
+invitados desechables con crun usaron `--service-dataplane=external`,
+conexiones directas a la API, iptables y el CIDR de Pods `10.42.0.0/16`.
+Instale ipset 7.19 antes del arranque. Compruebe que solo el proxy
+gestione los Services, sincronice las reglas y no se reinicie.
+
+| Perfil | ID | Transición observada | Ejecutor / verificador |
+| --- | --- | --- | --- |
+| E-proxy-137 | 303 | Las respuestas UDP a un origen fijo pasaron de 8080 a 9090 en el mismo destino. | 0 / 0 |
+| E-proxy-137 | 308 | Las respuestas UDP pasaron de `pod-server-1` a `pod-server-2`. | 0 / 0 |
+| E-proxy-137 | 448 | El destino local en terminación siguió atendiendo diez solicitudes TCP de nombre de host. | 0 / 0 |
+
+Ginkgo, JUnit estricto, el resumen y el vaciado terminaron con código 0
+sin omisiones. La limpieza del proxy y la retirada de los invitados
+tuvieron éxito. Se acreditan tres éxitos externos. Persisten la limitación
+UDP y el comportamiento S11 del proxy integrado. Los [registros de
+repetición](../../../compat/nonconformance-replays-v1.37.3.csv) conservan
+esos límites. Use `pass_config` para seleccionar el entorno verificado.
+El filtro del plan rechaza el proxy integrado y la versión externa anterior.
+
+| Artefacto | SHA-256 |
+| --- | --- |
+| Servidor | `c4ec205194047cc4ea60ca6e26ff21f1f578dc947ad953b8bdb04de3a394422c` |
+| Shim | `e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4` |
+| kube-proxy v1.37.3 | `d7b43ad09a18b5e32c92b804a33a3775d865bda1f09a8a2a56aee47844fcc1c7` |
+| Fedora `/var/tmp/lk-proxy137.r0NnGeUm/CONTENTS.sha256` (552 entradas) | `fee63f427cfb5a99191a30d95d164c7b04391f088022fee62dc023216f8840e4` |
+
 ### Punto de control
 
-**1.324 candidatos de litek8s, 1.219 revisiones activas, 178 exclusiones pendientes de confirmación y 23 casos B18 sin verificar.**
-De los 576 éxitos de la campaña, 113 coinciden con los 861
+**1.327 candidatos de litek8s, 1.216 revisiones activas, 178 exclusiones pendientes de confirmación y 23 casos B18 sin verificar.**
+De los 579 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
-casos iniciales, 357 tienen éxitos nuevos y 1.397 una decisión de alcance.
+casos iniciales, 360 tienen éxitos nuevos y 1.394 una decisión de alcance.
 Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 
 | Ruta | Con éxito | Sin éxito | Total |
 | --- | ---: | ---: | ---: |
-| Integrada | 1.040 | 158 | 1.198 |
-| Ampliada | 284 | 62 | 346 |
-| Subtotal planificado | 1.324 | 220 | 1.544 |
+| Integrada | 1.040 | 155 | 1.195 |
+| Ampliada | 287 | 62 | 349 |
+| Subtotal planificado | 1.327 | 217 | 1.544 |
 | Revisión | 0 | 1.200 | 1.200 |
 
-**Siguiente lote.** Verificar 303, 308 y 448 con kube-proxy externo.
-Conservar los fallos del proxy integrado. Seguir con CSI 1123, 1124,
-1212 y 1213, DRA 1011 y volúmenes locales 2609–2615. La reapertura
-no aporta éxitos. Los 23 casos B18 quedan fuera de ambas colas.
+De los 1.219 casos reabiertos, tres pasaron con el proxy externo y 28
+de los 31 fallos P0 siguen en revisión. Los 23 casos B18 quedan fuera
+de ambas colas.
+
+**Siguiente lote.** Verificar el montaje CSI en 1124 y luego 1123, 1212
+y 1213. Revisar la propiedad de los dispositivos en 1011 y el ciclo de
+vida de los discos desechables en 2609–2615.
