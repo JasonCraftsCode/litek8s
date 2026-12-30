@@ -6713,27 +6713,48 @@ y las microVM con presupuesto fijo quedan fuera de la ruta verificada.
 | 702, 809, 814, 822, 824, 827 | `96cd97e00159010cd3149f305c929503e5ca313aedac599d994e72ef2effafcf` |
 | 719–731, 734–747 | `55e5a3ffa46ed6ef8bb5bb5139547e3c31f254d11654a95c2adce31c20693421` |
 
+### Verificación con SELinux en modo obligatorio · 2026-12-30
+
+Las [pruebas por caso](../../../compat/nonconformance-selinux-v1.37.3.csv) registran revisión, fase, procesos y SHA-256 del JUnit real. Los casos del mismo informe comparten su huella. Se reabrieron 88 ID distintos, 61 de SELinux y reinicios, 26 de componentes y uno de CSI. El 1137 se mantuvo como control. La batería original de Kubernetes v1.37.3 para Linux arm64 coincidió con los 2744 nombres y ubicaciones de código. La selección previa conjunta incluyó 63 casos paralelos y 26 en serie. Para cada lote usa `--ids` y `--focus` del catálogo fijado y después `--check-live` con los mismos ID. Semilla 137003, sistema del nodo `custom`, un nodo elegible y compilaciones de diagnóstico. El SHA-256 del archivo oficial fue `cf465aeedf7385879e94e57f512d08502ec4f51d6b41fe8e60502382517eb8da`.
+
+| Grupo | Éxitos nuevos | Pruebas y trabajo pendiente |
+| --- | ---: | --- |
+| A | 0/3 | 924–926 terminaron correctamente en `712527b3`. La [última comprobación de denegación](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/node/security_context.go#L310-L320) depende de que el contenedor pueda leer el estado de selinuxfs. No pudo hacerlo. Los controles independientes ordinario, hostIPC y hostPID leyeron el archivo con c0,c1 y recibieron una denegación con c2,c3. Los tres siguen abiertos. |
+| B | 14/14 | 1135–1136 y 1138–1149. El registro inicial de 1135 agotó el tiempo antes de preparar el socket. La repetición limpia incluyó 1137, acreditado solo en `23086f62`. El caso 1142 detectó un desmontaje innecesario y luego verificó la conservación del montaje entre publicaciones distintas en `b158ee4c`. |
+| C | 15/26 | 1159–1167 y 1170–1175 verificaron contadores del nodo y eventos. 1150–1158 y 1168–1169 terminaron correctamente pero [omiten las métricas del controlador](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_selinux_mount.go#L1054-L1058) si no encuentran kube-controller-manager. Esos 11 siguen abiertos. Un primer consumidor con privilegios ocultó inicialmente el conflicto de 1150. La repetición en `b158ee4c` verificó FailedMount, el contador del nodo y los eventos recíprocos. Las consultas directas comprobaron ambas propiedades de conflicto y su retirada en el servidor integrado. |
+| D | 1/1 | 1306 con containerd. El rechazo del dominio privilegiado bloqueó el piloto. Las repeticiones limpias en `0f831e12` usaron CSI hostpath real, consulta CRI y recuperación de subPath. El ID único de montaje cambió de 2147494774 al subyacente 2147484081 y después a 2147495135. |
+| E | 28/44 | CSI hostpath 1331–1334, ext4 sobre dispositivo de bucle 2089–2092, montaje enlazado 2126–2129, enlace simbólico a montaje 2163–2166, enlace simbólico 2200–2203, directorio 2237–2240 y tmpfs 2313–2316. Las primeras pruebas locales 2237 y 2240 no encontraron el montaje del agente. La repetición completa usó montajes fijados por Pod en `563ff93f`. Cada cuarteto cubre eliminación normal y forzada, reinicio del agente, conservación de datos y niveles iguales o distintos. |
+| Requisitos de E | — | Sin ejecutar. 1997–2000 requieren destino e iniciador iSCSI y gestión nativa de sesiones y montajes. 2050–2053 requieren control exclusivo, formateo y montaje seguro del dispositivo local. 2360–2363 requieren NFSv3 y 2423–2426 NFSv4.0 con exportación, vinculación del PV y montaje nativo. No formatees dispositivos arbitrarios ni los sustituyas por un directorio. |
+
+**Entorno.** No se pudo acceder por SSH al host amd64 compartido. Los invitados locales desechables QEMU/HVF usaron Fedora Cloud Base Generic 45-1.4 aarch64, kernel 7.2.11-300.fc45, política dirigida 45.23-1, container-selinux 2.251.0-1 y policycoreutils 3.11-2. Modo obligatorio permanente, dos CPU virtuales, 1,5–2 GiB de RAM, discos de sistema y datos de 8 GiB cada uno, Btrfs para el sistema, ext4 para el agente y tmpfs. Cada invitado tuvo API, identidad, disco y puerto SSH local privados. Se conservó la política del host. Consulta los [requisitos del runtime](../runtime-integrations.md#selinux-en-nodos-linux).
+
+* E-SEL usó crun 1.29.1 y red integrada. Activa el [adaptador CSI](../../../compat/fixtures/spec13a-csi-hook-mount.yaml) solo en el clúster desechable. Usa `SPEC13A_SELINUX_TMPFS=1` en el auxiliar privilegiado. Prepara solo sockets nuevos y el registro exclusivo de los contenedores auxiliares. Verifica opciones de preparación y publicación, mountinfo, contextos de archivos y procesos y E/S del Pod. SELinuxMount está activo por defecto. Usa `--selinux-mount-rwop-only` solo para 1138, 1140, 1168, 1169, 1174 y 1175. SELinuxChangePolicy y SELinuxMountReadWriteOncePod permanecen activos obligatoriamente.
+* E-CSI-CRI, E-CSI-restart y E-local-restart usaron containerd 2.4.3 con SELinux activo, runc 1.6.1, crictl 1.37.0 y CNI del runtime. API y agente fueron servicios separados del mismo invitado. Para los reinicios usa el proveedor local, SSH privado y un alias kubelet.service del agente real. Prepara con container_file_t solo el PV exclusivo vacío o la raíz ext4 recién creada y su lost+found vacío. El agente seleccionó los niveles. Comprueba los procesos, las categorías conservadas y cambiadas (c0,c1 a c98,c99), el latido y los datos. Los procesos privilegiados pueden usar spc_t:s0.
+* En `c1bccc4f` ambos runtimes conservaron niveles automáticos distintos por Pod tras el reinicio y coincidieron las etiquetas de inicialización y aplicación. Ubuntu 24.04 con crun 1.14.1 conservó emptyDir y AppArmor en modo obligatorio y rechazó opciones explícitas de SELinux. Estos controles y las consultas nativas no suman éxitos de la batería original.
+* Al terminar se exigió la ausencia de Pods, reclamaciones, PV, adjuntos, montajes de prueba, sockets de registro, directorios de Pod y entradas del diario CSI. Retira la política de admisión del adaptador y su vinculación antes de destruir los invitados. No hubo comparación con un clúster estándar ni ejecución en amd64.
+
 ### Punto de control
 
-**1.460 candidatos de litek8s, 1 revisión activa, 0 exclusiones pendientes de confirmación y 0 casos sin clasificar.**
-De los 712 éxitos de la campaña, 113 coinciden con los 861
+**1.518 candidatos de litek8s, 31 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos sin clasificar.**
+De los 770 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
-casos iniciales, 493 tienen éxitos nuevos y 1.284 una decisión de alcance.
+casos iniciales, 551 tienen éxitos nuevos y 1.226 una decisión de alcance.
 Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 
 | Casos pendientes al inicio | Casos |
 | --- | ---: |
-| Éxitos nuevos | 493 |
-| Falta el entorno o la plataforma | 697 |
-| Capacidad no admitida | 252 |
+| Éxitos nuevos | 551 |
+| Falta el entorno o la plataforma | 655 |
+| Capacidad no admitida | 251 |
 | Combinación excluida | 168 |
 | Función opcional desactivada de forma predeterminada | 89 |
-| Falta un componente | 63 |
+| Falta un componente | 48 |
 | Legado, omisión incondicional o API retirada | 15 |
 | **Total** | **1.777** |
 
-De las 1.284 decisiones de alcance, 1.283 siguen confirmadas. Solo queda
-activo el [1011](#limpieza-de-dispositivos-ante-fallos-parciales) hasta que
+De las 1.226 decisiones de alcance, 1.195 siguen confirmadas. Quedan
+activos los 30 casos de SELinux descritos arriba y el
+[1011](#limpieza-de-dispositivos-ante-fallos-parciales), pendiente de que
 una reserva independiente sobreviva a la eliminación forzada.
 
 El seguimiento anterior desde `b8cc0401` añadió 17 candidatos, uno integrado
@@ -6745,12 +6766,12 @@ Estas comprobaciones no certifican la versión final.
 | Ruta | Con éxito | Sin éxito | Total |
 | --- | ---: | ---: | ---: |
 | Integrada | 1.133 | 48 | 1.181 |
-| Ampliada | 327 | 38 | 365 |
-| Subtotal planificado | 1.460 | 86 | 1.546 |
-| Revisión | 0 | 1.198 | 1.198 |
+| Ampliada | 385 | 23 | 408 |
+| Subtotal planificado | 1.518 | 71 | 1.589 |
+| Revisión | 0 | 1.155 | 1.155 |
 
-De los 1.219 casos reabiertos, 113 tienen nuevos éxitos (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones).
-Sigue en revisión uno de los 31 fallos P0. Los 23 casos B18 previamente
+De los 1.219 casos reabiertos, 171 tienen nuevos éxitos (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones, 29 E-SEL, 1 E-CSI-CRI, 4 E-CSI-restart, 24 E-local-restart).
+Siguen en revisión cuatro de los 31 fallos P0. Los 23 casos B18 previamente
 abiertos cuentan con éxitos integrados verificados en `300eaf6d`.
 
 **Siguiente lote.** Mantener el fallo de 1011 hasta independizar la reserva del dispositivo. Repetir 1192 y 1193 por su inestabilidad anterior y 992 y 994 tras los cambios de limpieza de DRA en la compilación final.

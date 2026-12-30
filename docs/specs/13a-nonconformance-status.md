@@ -6282,28 +6282,49 @@ microVMs remain outside the verified resize path.
 | 702, 809, 814, 822, 824, 827 | `96cd97e00159010cd3149f305c929503e5ca313aedac599d994e72ef2effafcf` |
 | 719–731, 734–747 | `55e5a3ffa46ed6ef8bb5bb5139547e3c31f254d11654a95c2adce31c20693421` |
 
+### Enforcing SELinux replay · 2026-12-30
+
+[Per-case evidence](../../compat/nonconformance-selinux-v1.37.3.csv) records the revision, phase, workers and live JUnit SHA-256. Cases sharing a report share its digest. The replay reopened 88 distinct IDs from the 61 enforcing/restart, 26 component and one CSI reviews. It retained 1137 as a separate control. Stock Kubernetes v1.37.3 on Linux arm64 matched all 2,744 names and source locations. The combined preflight selected 63 parallel and 26 serial cases. For each live batch, use the pinned catalog's `--ids` and `--focus`, then `--check-live` on the same IDs. Seed 137003, node OS `custom`, one eligible node, diagnostic builds. The release archive SHA-256 was `cf465aeedf7385879e94e57f512d08502ec4f51d6b41fe8e60502382517eb8da`.
+
+| Group | New passes | Evidence and remaining work |
+| --- | ---: | --- |
+| A | 0/3 | 924–926 returned green on `712527b3`. The [final denial assertion](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/node/security_context.go#L310-L320) requires a readable selinuxfs enforcement flag inside the workload. It was unavailable. Independent ordinary, hostIPC and hostPID checks read the same file at c0,c1 and received permission denied at c2,c3. Keep all three open. |
+| B | 14/14 | 1135–1136 and 1138–1149. The cold 1135 registration timed out before fixture socket provisioning. The clean rerun included 1137, still credited only to `23086f62`. Case 1142 first observed one unnecessary unstage, then verified stage retention with distinct publications on `b158ee4c`. |
+| C | 15/26 | 1159–1167 and 1170–1175 verified node counters and event behavior. 1150–1158 and 1168–1169 returned green but [skip controller metrics](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_selinux_mount.go#L1054-L1058) without a discoverable kube-controller-manager. Keep those 11 open. A privileged first holder initially hid the expected 1150 conflict. The retry on `b158ee4c` verified FailedMount, node mismatch and reciprocal events. Direct scrapes independently observed both conflict properties and their removal at the integrated endpoint. |
+| D | 1/1 | 1306 on containerd. A privileged-domain rejection blocked the pilot. Clean repetitions on `0f831e12` exercised real CSI hostpath, CRI lookup and stale subPath recovery. The recorded unique mount ID changed from 2147494774 through underlying 2147484081 to 2147495135. |
+| E | 28/44 | CSI hostpath 1331–1334, ext4 loop filesystem 2089–2092, bind 2126–2129, symlink to bind 2163–2166, symlink 2200–2203, directory 2237–2240 and tmpfs 2313–2316. Initial local probes 2237 and 2240 found no worker mount. The full local rerun used pinned Pod binds on `563ff93f`. Each quartet covers graceful and forced deletion, worker restart, retained data and unchanged or changed levels. |
+| E prerequisites | — | Unrun 1997–2000 need an iSCSI target, initiator and native session and mount lifecycle. 2050–2053 need safe local block-device ownership, formatting and mounting. 2360–2363 need native NFSv3 and 2423–2426 NFSv4.0 exports, PV binding and worker mounts. Do not format arbitrary devices or substitute a directory. |
+
+**Fixture.** The shared amd64 host was inaccessible over SSH. Disposable local QEMU/HVF guests used Fedora Cloud Base Generic 45-1.4 aarch64, kernel 7.2.11-300.fc45, targeted policy 45.23-1, container-selinux 2.251.0-1 and policycoreutils 3.11-2. Enforcing throughout, two vCPUs, 1.5–2 GiB RAM, 8 GiB system and 8 GiB data disks, Btrfs system storage, ext4 worker data and tmpfs. Each guest used a private API, identity, disk and forwarded loopback SSH port. No host policy changes. See [runtime prerequisites](../runtime-integrations.md#selinux-on-linux-workers).
+
+* E-SEL used crun 1.29.1 and bundled networking. Enable the [CSI hook](../../compat/fixtures/spec13a-csi-hook-mount.yaml) only in the disposable cluster. Use `SPEC13A_SELINUX_TMPFS=1` on the privileged mock helper. Provision only fresh driver sockets and the dedicated registry for the test sidecars. Check both stage and publish flags, mountinfo, file and process contexts and Pod I/O. The default enables SELinuxMount. Use `--selinux-mount-rwop-only` only for 1138, 1140, 1168, 1169, 1174 and 1175. SELinuxChangePolicy and SELinuxMountReadWriteOncePod are locked on.
+* E-CSI-CRI, E-CSI-restart and E-local-restart used containerd 2.4.3 with SELinux enabled, runc 1.6.1, crictl 1.37.0 and runtime CNI. Separate API and worker services shared the isolated guest. For restarts use the local provider, private SSH and a kubelet.service alias to the real worker. Provision only the empty dedicated local PV or the fresh ext4 loop root and empty lost+found as container_file_t. The worker selected the levels. Verify process labels, same and changed file categories (c0,c1 to c98,c99), heartbeat and data. Privileged processes can run as spc_t:s0.
+* On `c1bccc4f`, both runtimes preserved distinct automatically allocated Pod levels across restart and matched init and application labels. Ubuntu 24.04 with crun 1.14.1 retained ordinary emptyDir and enforced AppArmor, and rejected explicit SELinux options. Neither this control nor native gauge scrapes add upstream credit.
+* End checks required no Pods, claims, PVs, attachments, test mounts, registration sockets, Pod directories or CSI journal entries. Remove the hook policy and binding before destroying the guests. No stock cluster comparison or amd64 live result is claimed.
+
 ### Checkpoint
 
-**1,460 litek8s candidates, 1 active review, 0 exclusions awaiting confirmation and 0 unclassified cases.**
-Of 712 campaign passes, 113 overlap the 861 credited
+**1,518 litek8s candidates, 31 active reviews, 0 exclusions awaiting confirmation and 0 unclassified cases.**
+Of 770 campaign passes, 113 overlap the 861 credited
 [historical passes](../../compat/NONCONFORMANCE.md). Of the original
-1,777 cases, 493 have new passes and 1,284 have scope decisions.
+1,777 cases, 551 have new passes and 1,226 have scope decisions.
 These figures span revisions. No full sweep ran.
 
 | Original backlog | Cases |
 | --- | ---: |
-| New passes | 493 |
-| Missing fixture or platform | 697 |
-| Unsupported capability | 252 |
+| New passes | 551 |
+| Missing fixture or platform | 655 |
+| Unsupported capability | 251 |
 | Excluded combination | 168 |
 | Optional feature disabled by default | 89 |
-| Missing component | 63 |
+| Missing component | 48 |
 | Legacy, unconditional skip or removed API | 15 |
 | **Total** | **1,777** |
 
-Of the 1,284 scope decisions, 1,283 remain confirmed. Only
-[1011](#device-cleanup-under-partial-failure) remains active until
-an independent reservation survives force-deletion.
+Of the 1,226 scope decisions, 1,195 remain confirmed. The 30 SELinux
+cases above remain active alongside
+[1011](#device-cleanup-under-partial-failure), pending an independent
+reservation that survives force-deletion.
 
 The earlier focused follow-up since `b8cc0401` added 17 candidates, one
 bundled and 16 extended. On `b4085e4b` the locked build and all 350
@@ -6313,12 +6334,12 @@ all 159 cached reports. These checks do not certify the release build.
 | Route | With a pass | Without a pass | Total |
 | --- | ---: | ---: | ---: |
 | Bundled | 1,133 | 48 | 1,181 |
-| Extended | 327 | 38 | 365 |
-| Planned subtotal | 1,460 | 86 | 1,546 |
-| Review | 0 | 1,198 | 1,198 |
+| Extended | 385 | 23 | 408 |
+| Planned subtotal | 1,518 | 71 | 1,589 |
+| Review | 0 | 1,155 | 1,155 |
 
-Of 1,219 reopened cases, 113 have new passes (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones).
-One of 31 P0 failures remains under review. All 23 previously open B18
+Of 1,219 reopened cases, 171 have new passes (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones, 29 E-SEL, 1 E-CSI-CRI, 4 E-CSI-restart, 24 E-local-restart).
+Four of 31 P0 failures remain under review. All 23 previously open B18
 cases have verified bundled passes on `300eaf6d`.
 
 **Next batch.** Keep 1011 failed pending independent device ownership. On the release build repeat 1192 and 1193 for earlier instability and 992 and 994 after the DRA cleanup changes.
