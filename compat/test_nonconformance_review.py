@@ -428,7 +428,13 @@ class RegressionReview(unittest.TestCase):
             self.assertEqual(rows[i]["pass_revision"], "cedd528a")
             self.assertIn("ResourceExhausted", rows[i]["reason"])
             self.assertEqual(rows[i]["ci_passed"], 44)
-        for i in (1185, 1191, 1216):
+        self.assertEqual(rows[1185]["state"], "candidate")
+        self.assertEqual(rows[1185]["assessed"], "failed")
+        self.assertEqual(rows[1185]["pass_config"], "E-mock-hook")
+        self.assertEqual(rows[1185]["pass_revision"], "cedd528a")
+        self.assertIn("no external resizer", rows[1185]["reopen"])
+        self.assertIn("EXPAND_VOLUME", rows[1185]["reason"])
+        for i in (1182, 1183, 1184, 1186, 1191, 1215, 1216):
             self.assertEqual(rows[i]["state"], "fixture")
             self.assertIn("mock/service/node.go", rows[i]["evidence"])
             self.assertGreater(rows[i]["ci_passed"], 0)

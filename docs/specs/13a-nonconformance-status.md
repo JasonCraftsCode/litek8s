@@ -5253,25 +5253,59 @@ volume again. Replaying the first consumer's journal leaves this stage
 alone until the second consumer releases it. All 34 node CSI tests
 passed locally. Neither control verifies API deletion or a live mount.
 
+### CSI expansion without a resizer
+
+Case 1185 has 44 archived CI passes. Both [v1.33.13](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/storage/csimock/csi_volume_expansion.go#L112-L161)
+and [v1.37.3](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_volume_expansion.go#L117-L166)
+request 6Gi after the consumer starts. The [mock options](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/base.go#L211-L214)
+omit the [resizer manifest](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/drivers/csi.go#L583-L585).
+The catalog setup in `1c3a309a` keeps the provisioner and StorageClass
+expansion enabled and removes the resizer from this control only.
+
+The assertion checks `PersistentVolumeClaimResizing`, but the
+[API value](https://github.com/kubernetes/kubernetes/blob/v1.37.3/staging/src/k8s.io/api/core/v1/types.go#L660)
+is `Resizing`. Require full watches of the bound PV and PVC for two
+minutes after the request, unchanged capacity, no resize condition
+and no expansion RPC. The offline selection matched one test.
+
+On Fedora, 1185 passed on `cedd528a` with the `4d7777ef` mount helper,
+seed 137003 and one worker. The provisioner and attacher were present.
+Mount identities matched and the Pod reached Running before the request
+grew from 1Gi to 6Gi. Both capacities stayed at 1Gi for 121 seconds
+across 58 independent samples with no resize conditions or expansion RPCs.
+Complete watches agreed on 11 PV, 13 PVC and 5 attachment events.
+
+The [mock](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/drivers/csi-test/mock/service/controller.go#L583-L590)
+advertised `EXPAND_VOLUME`. This pass covers the absence of the resizer.
+The local control in `150f3cc8` checks both capacities and the wire
+conditions after two reconciliation cycles. All 43 CSI controller tests
+passed.
+
+Driver, Ginkgo, live checker and strict JUnit exited 0. Unpublish,
+unstage, detach and deletion were verified. The policy, guests, disks
+and 11 ports were released. Fedora
+`/var/tmp/lk-noexpand.4nnPm7lM/CONTENTS.sha256` covers 334 entries.
+SHA-256 `4ac99e577095b26792a90ca38c764b0d8516078d3e0eef925ee0bb01525d4376`.
+
 ### Checkpoint
 
-**1,341 litek8s candidates, 1,202 active reviews, 178 exclusions awaiting confirmation and 23 unverified B18 cases.**
-Of 593 campaign passes, 113 overlap the 861 credited
+**1,342 litek8s candidates, 1,201 active reviews, 178 exclusions awaiting confirmation and 23 unverified B18 cases.**
+Of 594 campaign passes, 113 overlap the 861 credited
 [historical passes](../../compat/NONCONFORMANCE.md). Of the original
-1,777 cases, 374 have new passes and 1,380 have scope decisions.
+1,777 cases, 375 have new passes and 1,379 have scope decisions.
 These figures span revisions. No full sweep ran.
 
 | Route | With a pass | Without a pass | Total |
 | --- | ---: | ---: | ---: |
 | Bundled | 1,040 | 148 | 1,188 |
-| Extended | 301 | 55 | 356 |
-| Planned subtotal | 1,341 | 203 | 1,544 |
+| Extended | 302 | 54 | 356 |
+| Planned subtotal | 1,342 | 202 | 1,544 |
 | Review | 0 | 1,200 | 1,200 |
 
-Of 1,219 reopened cases, ten passed with the external proxy and seven
+Of 1,219 reopened cases, ten passed with the external proxy and eight
 with the CSI helper. Of 31 P0 failures, 24 remain under review. The
 23 B18 cases remain outside both queues.
 
-**Next batch.** Check 1185 without a resizer. Verify the 6Gi request
-and unchanged PV and PVC capacities over two minutes. Revisit 1215 and
-1216 after separating volume protection from the Pod lifetime.
+**Next batch.** Check 1184 with the resizer and no node expansion.
+Require the PV and PVC to reach 6Gi with the same Pod UID. Revisit
+1215 and 1216 when volume protection can outlive Pod deletion.
