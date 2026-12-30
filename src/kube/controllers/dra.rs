@@ -253,11 +253,18 @@ pub(super) fn resolve_templates(
                 else {
                     return Ok(Err(TemplateError::Missing(format!("ResourceClaimTemplate {template:?} not found"))));
                 };
+                // DRA drivers use the Pod-local name to locate inline claim metadata.
+                let mut annotations = template
+                    .pointer("/spec/metadata/annotations")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                annotations.insert("resource.kubernetes.io/pod-claim-name".into(), json!(alias));
                 api.create_object(GROUP, CLAIMS, Some(&ns), json!({
                     "metadata": {
                         "name": name,
                         "labels": template.pointer("/spec/metadata/labels").cloned().unwrap_or(json!({})),
-                        "annotations": template.pointer("/spec/metadata/annotations").cloned().unwrap_or(json!({})),
+                        "annotations": annotations,
                         "ownerReferences": [{
                             "apiVersion": "v1", "kind": "Pod", "name": util::name(pod),
                             "uid": util::uid(pod), "controller": true, "blockOwnerDeletion": true,
@@ -1626,6 +1633,32 @@ mod tests {
     }
 
     #[test]
+    fn dra_template_metadata_uses_the_pod_claim_name() {
+        let api = api(None);
+        setup(&api);
+        let key = "resource.kubernetes.io/pod-claim-name";
+        let annotations = json!({key: "stale", "example.com/note": "keep"});
+        create(&api, GROUP, "resourceclaimtemplates", Some("default"), json!({
+            "metadata": {"name": "template"},
+            "spec": {"metadata": {"annotations": annotations}, "spec": claim_spec()},
+        }));
+        let consumer = pod(
+            &api,
+            "consumer",
+            json!({"name": "gpu", "resourceClaimTemplateName": "template"}),
+        );
+        let Ok(resolved) = resolve_templates(&api, &consumer).unwrap() else {
+            panic!("expected a generated claim");
+        };
+        let name = claim_names(&resolved).next().unwrap();
+        let claim = api.get_object(GROUP, CLAIMS, "default", name).unwrap();
+        assert_eq!(claim["metadata"]["annotations"][key], "gpu");
+        assert_eq!(claim["metadata"]["annotations"]["example.com/note"], "keep");
+        let template = api.get_object(GROUP, "resourceclaimtemplates", "default", "template").unwrap();
+        assert_eq!(template["spec"]["metadata"]["annotations"], annotations);
+    }
+
+    #[test]
     fn dra_waits_for_complete_latest_inventory_and_recovers_template_claim() {
         let api = api(None);
         setup(&api);
@@ -1662,6 +1695,7 @@ mod tests {
         let claim = claim_names(&pending).next().unwrap().to_string();
         let generated = api.get_object(GROUP, CLAIMS, "default", &claim).unwrap();
         assert!(owned_by_pod(&generated, &original));
+        assert_eq!(generated["metadata"]["annotations"]["resource.kubernetes.io/pod-claim-name"], "gpu");
         create(
             &api,
             GROUP,
