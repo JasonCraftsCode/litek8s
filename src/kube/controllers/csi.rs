@@ -2,6 +2,7 @@
 //! attachers. The sidecars own operations on the storage system.
 
 pub(crate) mod stage;
+pub(crate) mod selinux;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1284,10 +1285,12 @@ pub(crate) fn publication_authorizes(pv: &Value, pod: &Value, claim: &Value, nod
 
 pub(crate) fn reconcile_volume(api: &ApiState, name: &str) -> Result<super::Requeue, ApiError> {
     let Some(mut pv) = api.get_object("", "persistentvolumes", "", name) else {
+        api.selinux_warnings.clear(name);
         return Ok(None);
     };
     let driver = driver(&pv).to_string();
     if driver.is_empty() {
+        api.selinux_warnings.clear(name);
         return Ok(None);
     }
     let (ns, claim_name, uid) = (
@@ -1359,6 +1362,12 @@ pub(crate) fn reconcile_volume(api: &ApiState, name: &str) -> Result<super::Requ
         }
     }
     let pods = api.store().list("", "pods", Some(&ns)).0;
+    if bound && volume_mode(&pv) != "Block" && api.get_object(GROUP, "csidrivers", "", &driver)
+        .is_some_and(|d| d["spec"]["seLinuxMount"] == true) {
+        api.selinux_warnings.reconcile(api, name, &claim_name, &pods);
+    } else {
+        api.selinux_warnings.clear(name);
+    }
     let saved_consumer = exclusive_consumer(&pv).to_string();
     let multi_node = pv
         .pointer("/spec/accessModes")
@@ -2029,6 +2038,37 @@ mod tests {
                 "volumes": [{"name": "disk", "persistentVolumeClaim": {"claimName": "data"}}]}
         }))?;
         Ok(api)
+    }
+
+    #[test]
+    fn selinux_warnings_reconcile_events_metrics_and_terminal_consumers() -> anyhow::Result<()> {
+        let api = bound_consumer(Some(json!({"seLinuxMount": true})))?;
+        for (name, level) in [("alice","s0:c1,c2"), ("bob","s0:c3,c4")] {
+            api.create_object("", "pods", Some("default"), json!({
+                "metadata": {"name": name},
+                "spec": {"securityContext": {"seLinuxOptions":{"level": level}},
+                    "containers": [{"name":"app","image":"busybox","volumeMounts":[{"name":"v","mountPath":"/data"}]}],
+                    "volumes": [{"name": "v", "persistentVolumeClaim": {"claimName": "data"}}]}
+            }))?;
+        }
+        let metrics = || {
+            let mut out = String::new();
+            api.selinux_warnings.render(&mut out);
+            out
+        };
+        reconcile_volume(&api, "disk")?;
+        reconcile_volume(&api, "disk")?;
+        let out = metrics();
+        assert_eq!(out.matches("property=\"SELinuxLabel\"").count(), 2, "{out}");
+        let events = api.store().list("", "events", Some("default")).0;
+        let warnings: Vec<_> = events.iter().filter(|e| e["reason"] == "SELinuxLabelConflict").collect();
+        assert_eq!(warnings.len(), 2, "{events:?}");
+        assert!(warnings.iter().all(|e| e["count"] == 1));
+        let pod = api.get_object("", "pods", "default", "bob").unwrap();
+        util::write_status(&api, "", "pods", &pod, json!({"phase":"Succeeded"}))?;
+        reconcile_volume(&api, "disk")?;
+        assert!(metrics().is_empty());
+        Ok(())
     }
 
     #[test]

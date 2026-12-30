@@ -239,6 +239,7 @@ pub struct ApiState {
     pub(crate) terminated_pod_gc_threshold: usize,
     pub(crate) lifecycle: super::controllers::NodeLifecycle,
     pub(crate) metrics: Metrics,
+    pub(crate) selinux_warnings: super::controllers::csi::selinux::Warnings,
     /// Where pods on other nodes reach this server over the pod overlay
     /// (the local node's pod gateway and the in-cluster port), once known.
     pub(crate) overlay_endpoint: std::sync::OnceLock<(String, u16)>,
@@ -333,6 +334,7 @@ impl ApiState {
             terminated_pod_gc_threshold: 0,
             lifecycle: super::controllers::NodeLifecycle::default(),
             metrics: Metrics::default(),
+            selinux_warnings: Default::default(),
             overlay_endpoint: std::sync::OnceLock::new(),
             signer,
             pod_port: std::sync::atomic::AtomicU16::new(0),
@@ -10893,6 +10895,7 @@ impl ApiState {
         // These components currently expose only Prometheus text.
         out.text_only(|text| {
             self.apf.render(text);
+            self.selinux_warnings.render(text);
             if let Some(audit) = &self.audit {
                 audit.render_metrics(text);
             }
