@@ -5939,9 +5939,32 @@ No network device or export was mounted in this control.
   Reopen when the actual device links or binds can be verified before
   disruption and after restart. Synthetic paths would mask leaks.
 
+### Device allocation after the toleration fix
+
+All 25 cases below failed and each had ten historical passes. Compare
+[1.33.13](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/dra/dra.go)
+and [1.37.3](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/dra/dra.go)
+with the [allocator](../../src/kube/controllers/dra.rs) at `f1813c21`.
+The 51 focused tests passed, including placement, claim limits,
+administrative sharing, reservation recovery and driver negotiation.
+
+| IDs | Missing requirement and retest condition |
+| --- | --- |
+| 938–940, 942–943, 945–949, 951–954 | The 1.34+ extended resource tests require generated claims, per-container mappings, contention and release. The scheduler consumes explicit claims and templates. Retest with translation and lifecycle accounting. Keep plugin precedence and invalid-name controls separate. |
+| 990, 1004 | The later suite tests partial capacity and shared counters. Administrative access leaves ordinary reservations intact. Require quantitative accounting through release before admitting these devices. |
+| 991 | Both pins require eviction of an existing consumer and the deletion condition. Placement checks cannot provide eviction. |
+| 1005–1008, 1050 | Both pins cover ordered alternatives. Require firstAvailable allocation, constraint evaluation and configuration scoped to the chosen subrequest. |
+| 1045 | The 1.36+ health case requires NodeWatchResources and message transitions in allocatedResourcesStatus. The node handles prepare and unprepare only. |
+| 1052, 1053 | Both pins exercise the v1beta2 API. The [registry](../../src/kube/registry.rs) offers v1 and v1beta1. Require v1beta2 objects and ordered alternatives for 1052. |
+
+Confirm these limits for the current scheduling profile. Keep 992 and
+994 separate. The older suite exercises NoSchedule with Exists. The
+newer tests distinguish NoExecute and NoSchedule. Neither tests eviction.
+For 1011 retain the active investigation into reservation lifetime.
+
 ### Checkpoint
 
-**1,377 litek8s candidates, 67 active reviews, 0 exclusions awaiting confirmation and 0 open cases.**
+**1,377 litek8s candidates, 42 active reviews, 0 exclusions awaiting confirmation and 0 open cases.**
 Of 629 campaign passes, 113 overlap the 861 credited
 [historical passes](../../compat/NONCONFORMANCE.md). Of the original
 1,777 cases, 410 have new passes and 1,367 have scope decisions.

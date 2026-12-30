@@ -6347,9 +6347,34 @@ El control no montó dispositivos ni exportaciones de red.
   Reabrir cuando se puedan verificar los enlaces o montajes reales antes
   de la interrupción y tras el reinicio. Rutas ficticias ocultarían fugas.
 
+### Asignación de dispositivos tras corregir las tolerancias
+
+Los 25 casos siguientes fallaron y cada uno tuvo diez éxitos históricos.
+Se compararon [1.33.13](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/dra/dra.go)
+y [1.37.3](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/dra/dra.go)
+con el [asignador](../../../src/kube/controllers/dra.rs) de `f1813c21`.
+Pasaron las 51 pruebas específicas, incluidas las de programación, límites
+de solicitudes, uso administrativo compartido, recuperación de reservas
+y negociación del controlador.
+
+| Casos | Requisito ausente y condición para repetir |
+| --- | --- |
+| 938–940, 942–943, 945–949, 951–954 | Las pruebas de recursos extendidos desde 1.34 requieren solicitudes generadas, asignaciones por contenedor, contención y liberación. El planificador consume solicitudes explícitas y plantillas. Repetir con traducción y contabilidad del ciclo de vida. Mantener separados los controles de prioridad del complemento y nombres no válidos. |
+| 990, 1004 | La batería posterior comprueba capacidad parcial y contadores compartidos. El acceso administrativo conserva las reservas ordinarias. Exigir contabilidad cuantitativa hasta la liberación antes de admitir estos dispositivos. |
+| 991 | Ambas versiones requieren el desalojo de un consumidor existente y la condición de borrado. Comprobar la programación no permite desalojar. |
+| 1005–1008, 1050 | Ambas versiones cubren alternativas ordenadas. Exigir asignación firstAvailable, evaluación de restricciones y configuración limitada a la subsolicitud elegida. |
+| 1045 | El caso de salud desde 1.36 requiere NodeWatchResources y cambios de mensaje en allocatedResourcesStatus. El nodo solo gestiona la preparación y su retirada. |
+| 1052, 1053 | Ambas versiones prueban la API v1beta2. El [registro](../../../src/kube/registry.rs) ofrece v1 y v1beta1. Exigir objetos v1beta2 y alternativas ordenadas para el 1052. |
+
+Se confirman estos límites del perfil de programación actual. Mantener
+separados 992 y 994. La versión anterior prueba NoSchedule con Exists.
+Los casos nuevos distinguen NoExecute y NoSchedule. Ninguno prueba el
+desalojo. Mantener activa la investigación del 1011 sobre la duración
+de las reservas.
+
 ### Punto de control
 
-**1.377 candidatos de litek8s, 67 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos abiertos.**
+**1.377 candidatos de litek8s, 42 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos abiertos.**
 De los 629 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
 casos iniciales, 410 tienen éxitos nuevos y 1.367 una decisión de alcance.
