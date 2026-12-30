@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     controllers::{scheduler, util},
-    quantity,
+    quantity, resources,
     server::{ApiError, ApiState},
     store::CommitFence,
     validation,
@@ -450,13 +450,19 @@ pub(crate) fn revision(pod: &Value) -> String {
         })
         .collect();
     hex::encode(Sha256::digest(
-        serde_json::to_vec(&resources).expect("Pod resource list serializes"),
+        serde_json::to_vec(&(&pod["spec"]["resources"], resources)).expect("Pod resource list serializes"),
     ))
 }
 
 /// Keep a grant when a worker's earlier status report races with allocation.
 /// Also retain the seeded baseline until the first attempt reports its settings.
 pub(crate) fn preserve_allocations(pod: &Value, status: &mut Value) {
+    if let Some(granted) = pod["status"].get("allocatedResources") {
+        status["allocatedResources"] = granted.clone();
+    }
+    if status.get("resources").is_none() && let Some(prior) = pod["status"].get("resources") {
+        status["resources"] = prior.clone();
+    }
     for (_, field) in CONTAINERS {
         for entry in status
             .get_mut(field)
@@ -529,7 +535,13 @@ pub(crate) fn allocate(
         }
 
         let mut status = pod["status"].clone();
-        let mut growing = false;
+        let (cpu, mem) = scheduler::pod_requests(&pod["spec"]);
+        let (held_cpu, held_mem) = scheduler::allocated_pod_requests(&pod);
+        let growing = cpu > held_cpu || mem > held_mem;
+        let allocation = resources::allocation(&pod["spec"]);
+        if !lists_equal(&allocation, &status["allocatedResources"]) {
+            status["allocatedResources"] = allocation;
+        }
         for (field, statuses) in CONTAINERS {
             for entry in status
                 .get_mut(statuses)
@@ -542,15 +554,6 @@ pub(crate) fn allocate(
                     .find(|c| c["name"] == entry["name"])
                 {
                     let requests = request_map(&requirements(container));
-                    for resource in RESOURCES {
-                        growing |= requests.get(resource).is_some_and(|want| {
-                            let allocated = entry["allocatedResources"]
-                                .get(resource)
-                                .unwrap_or(&Value::Null);
-                            quantity::cmp_exact(want, allocated)
-                                .map_or_else(|| quantity::is_positive_quantity(want), |o| o.is_gt())
-                        });
-                    }
                     if !lists_equal(&requests, &entry["allocatedResources"]) {
                         entry["allocatedResources"] = requests;
                     }
@@ -564,7 +567,6 @@ pub(crate) fn allocate(
             if let Some(reason) = scheduler::pressure(&node_obj) {
                 return Some(json!({"reason": "Deferred", "message": format!("node has {reason}")}));
             }
-            let (cpu, mem) = scheduler::pod_requests(&pod["spec"]);
             let alloc = &node_obj["status"]["allocatable"];
             let cpu_limit = alloc.get("cpu").and_then(quantity::milli_of);
             let mem_limit = alloc.get("memory").and_then(quantity::milli_of);
@@ -600,7 +602,6 @@ pub(crate) fn allocate(
                 .filter(|p| util::is_active(p) && deferred(p).is_some() && retry_order(p) < order)
                 .collect();
             earlier.sort_unstable_by_key(|p| retry_order(p));
-            let (held_cpu, held_mem) = scheduler::allocated_pod_requests(&pod);
             for peer in earlier {
                 let (want_cpu, want_mem) = scheduler::pod_requests(&peer["spec"]);
                 let (have_cpu, have_mem) = scheduler::allocated_pod_requests(peer);
@@ -634,6 +635,44 @@ pub(crate) fn allocate(
 mod tests {
     use super::*;
     use crate::kube::server::ApiState;
+
+    #[test]
+    fn pod_resize_budget_holds_grants_across_reversal_and_stale_reports() -> anyhow::Result<()> {
+        use crate::kube::store::ObjectKey;
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let node = api.create_object("", "nodes", None, json!({"metadata":{"name":"worker"}}))?;
+        util::write_status(&api, "", "nodes", &node, json!({"allocatable":{"cpu":"1","memory":"1Gi"}}))?;
+        let create = |name: &str, desired: &str, granted: &str, actual: &str| {
+            api.store().create(ObjectKey::new("", "pods", "default", name), json!({
+                "apiVersion":"v1","kind":"Pod",
+                "metadata":{"name":name,"namespace":"default","uid":name,"generation":2},
+                "spec":{"nodeName":"worker","overhead":{"cpu":"10m"},"resources":{"requests":{"cpu":desired}},
+                    "containers":[{"name":"app","image":"nginx"}]},
+                "status":{"phase":"Running","resources":{"requests":{"cpu":actual}},"allocatedResources":{"cpu":granted}}
+            })).unwrap()
+        };
+        let first = create("first", "600m", "110m", "100m");
+        let second = create("second", "600m", "110m", "100m");
+        let grant = |pod: &Value| allocate(&api, "worker", "default", &json!({
+            "name":pod["metadata"]["name"], "uid":pod["metadata"]["uid"], "revision":revision(pod)
+        }).to_string(), &CommitFence::default());
+        assert_eq!(scheduler::allocated_pod_requests(&first), (110, 0));
+        assert_eq!(grant(&first), Some(json!({})));
+        assert_eq!(grant(&second).unwrap()["reason"], "Deferred");
+        let granted = api.get_object("", "pods", "default", "first").unwrap();
+        let mut stale = first["status"].clone();
+        preserve_allocations(&granted, &mut stale);
+        assert_eq!(stale["allocatedResources"]["cpu"], "610m");
+        let mut reversed = granted.clone();
+        reversed["spec"]["resources"]["requests"]["cpu"] = json!("100m");
+        reversed["status"]["resources"]["requests"]["cpu"] = json!("600m");
+        reversed["status"]["allocatedResources"]["cpu"] = json!("110m");
+        assert_ne!(revision(&granted), revision(&reversed));
+        assert_eq!(scheduler::allocated_pod_requests(&reversed), (610, 0));
+        let held = super::super::resources::resident(&reversed, "cpu", true);
+        assert_eq!(held, 610);
+        Ok(())
+    }
 
     #[test]
     fn pod_resize_keeps_the_previous_limit_before_the_first_attempt() -> anyhow::Result<()> {

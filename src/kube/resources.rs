@@ -115,10 +115,9 @@ fn pod_level(spec: &Value, kind: &str, resource: &str) -> Option<i128> {
     }
 }
 
-fn effective_request(spec: &Value, resource: &str, amount: impl Fn(&str, &Value) -> Option<i128>) -> i128 {
+fn budget_request(spec: &Value, resource: &str) -> i128 {
     let Some(fields) = spec.as_object() else { return 0 };
-    let containers = container_peak(fields, amount).unwrap_or(0);
-    let pod = pod_level(spec, "requests", resource).or_else(|| {
+    pod_level(spec, "requests", resource).or_else(|| {
         let limit = pod_level(spec, "limits", resource)?;
         if resource.starts_with("hugepages-") {
             return Some(limit);
@@ -126,14 +125,32 @@ fn effective_request(spec: &Value, resource: &str, amount: impl Fn(&str, &Value)
         // A limit-only Pod defaults its requests from the desired containers
         // when they supply this resource, otherwise from the Pod limit.
         Some(container_request_peak(fields, resource).unwrap_or(limit))
-    }).unwrap_or(0);
-    // A valid Pod budget covers its containers' declared requests. A stored
-    // legacy spec or a not-yet-actuated resize can still leave a larger peak.
-    pod.max(containers).saturating_add(overhead(spec, resource))
+    }).unwrap_or(0)
 }
 
 pub(super) fn request_nanos(spec: &Value, resource: &str) -> i128 {
-    effective_request(spec, resource, |_, container| container_request(container, resource))
+    let containers = spec.as_object().and_then(|s| container_request_peak(s, resource)).unwrap_or(0);
+    budget_request(spec, resource).max(containers).saturating_add(overhead(spec, resource))
+}
+
+/// PodStatus.AllocatedResources includes the overhead exactly once. Preserve
+/// the container peak for resources outside the scope of the Pod budget.
+pub(crate) fn allocation(spec: &Value) -> Value {
+    let mut names = std::collections::BTreeSet::new();
+    for list in [&spec["overhead"], &spec["resources"]["requests"], &spec["resources"]["limits"]] {
+        names.extend(list.as_object().into_iter().flat_map(|map| map.keys()));
+    }
+    for (field, _) in resize::CONTAINERS {
+        for c in spec[field].as_array().into_iter().flatten() {
+            for key in ["requests", "limits"] {
+                names.extend(c["resources"][key].as_object().into_iter().flat_map(|map| map.keys()));
+            }
+        }
+    }
+    Value::Object(names.into_iter().map(|name| {
+        let amount = request_nanos(spec, name);
+        (name.clone(), Value::String(super::quota::format_nanos(name, amount)))
+    }).collect())
 }
 
 pub(super) fn limit_nanos(spec: &Value, resource: &str) -> i128 {
@@ -154,7 +171,8 @@ pub(super) fn resident_nanos(pod: &Value, resource: &str, include_desired: bool)
     if !matches!(resource, "cpu" | "memory") {
         return request_nanos(spec, resource);
     }
-    effective_request(spec, resource, |statuses, container| {
+    let Some(fields) = spec.as_object() else { return 0 };
+    let containers = container_peak(fields, |statuses, container| {
         let desired = container_request(container, resource);
         let Some(status) = resize::status_for(pod, statuses, &container["name"]) else {
             return desired;
@@ -169,7 +187,16 @@ pub(super) fn resident_nanos(pod: &Value, resource: &str, include_desired: bool)
         };
         let held = granted.max(running);
         if include_desired { held.max(desired) } else { held }
-    })
+    }).unwrap_or(0);
+    // During first admission there may be no grant yet. Once seeded, an
+    // empty map is a real zero allocation, even for a newly added budget.
+    let granted = pod["status"].get("allocatedResources").filter(|v| v.is_object());
+    let desired = if include_desired || granted.is_none() {
+        budget_request(spec, resource)
+    } else { 0 };
+    let running = pod["status"]["resources"]["requests"].get(resource).and_then(nanos_of).unwrap_or(0);
+    let allocated = granted.and_then(|r| r.get(resource)).and_then(nanos_of).unwrap_or(0);
+    desired.max(running).max(containers).saturating_add(overhead(spec, resource)).max(allocated)
 }
 
 pub(super) fn resident(pod: &Value, resource: &str, include_desired: bool) -> i128 {
