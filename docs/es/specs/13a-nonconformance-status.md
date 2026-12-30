@@ -6563,23 +6563,60 @@ y el desmontaje con semilla 137003 y un trabajador.
 El resultado solo cubre el proxy externo.
 SHA-256 del informe `6db461e793172564bb0b0f5085fbda2b4253667d3dd9f726e561e7b938a73f7e`.
 
+### Distribución de tráfico con kube-proxy externo
+
+Los casos 471–476 pasaron juntos en `9154b67d` con E-proxy-zones.
+Tanto [v1.33.13](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/network/traffic_distribution.go)
+como [v1.37.3](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/network/traffic_distribution.go#L52-L158)
+exigen tres zonas. Los casos 471, 472 y 475 necesitan al menos dos
+nodos programables por zona. Cada caso tenía 44 omisiones explícitas
+históricas. El controlador original omitía las pistas de ubicación.
+La prueba de regresión detectó que faltaba la zona de un destino
+listo. Una comprobación aislada de la API también verificó el cambio
+de etiqueta y la retirada de la preferencia.
+
+Usar seis nodos programables con crun en KVM de Fedora. Asignar dos
+nodos por valor de `topology.kubernetes.io/zone` antes de iniciar
+kube-proxy v1.37.3 externo en modo iptables. Verificar gestión exclusiva,
+sincronización de zonas y ausencia de reinicios en cada nodo. Con
+semilla 137003 y un trabajador coincidieron las zonas y las pistas
+`forZones` de los destinos listos. Solo PreferSameNode solicitó además
+`forNodes`. Comprobar las respuestas reales.
+
+| Caso | Preferencia | Clientes | Respuestas registradas |
+| --- | --- | ---: | ---: |
+| 471 | PreferClose | 4 | 44 |
+| 472 | PreferSameZone | 4 | 64 |
+| 473 | PreferClose | 3 | 33 |
+| 474 | PreferSameZone | 3 | 37 |
+| 475 | PreferSameNode con alternativa en la zona | 4 | 44 |
+| 476 | PreferSameNode tras perder un destino | 2 | 66 |
+
+En 476 el cliente afectado registró 11 respuestas locales, 11 del
+destino alternativo y 11 del reemplazo local. Una respuesta alternativa
+llegó durante la convergencia del proxy tras quedar listo el reemplazo.
+Pasaron los controles en vivo, JUnit estricto, vaciado y desmontaje.
+Ninguna máquina registró OOM. Estos resultados no cubren la limitación
+del proxy integrado ni el asignador Auto de 470. SHA-256 del informe
+`e13c0484b3ddd57690e0f9a1186ab749b781b9eaa931b3d5009e4127b0a898e7`.
+
 ### Punto de control
 
-**1.385 candidatos de litek8s, 7 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos abiertos.**
-De los 637 éxitos de la campaña, 113 coinciden con los 861
+**1.391 candidatos de litek8s, 1 revisión activa, 0 exclusiones pendientes de confirmación y 0 casos abiertos.**
+De los 643 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
-casos iniciales, 418 tienen éxitos nuevos y 1.359 una decisión de alcance.
+casos iniciales, 424 tienen éxitos nuevos y 1.353 una decisión de alcance.
 Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 
 | Ruta | Con éxito | Sin éxito | Total |
 | --- | ---: | ---: | ---: |
-| Integrada | 1.064 | 123 | 1.187 |
-| Ampliada | 321 | 38 | 359 |
-| Subtotal planificado | 1.385 | 161 | 1.546 |
+| Integrada | 1.064 | 117 | 1.181 |
+| Ampliada | 327 | 38 | 365 |
+| Subtotal planificado | 1.391 | 155 | 1.546 |
 | Revisión | 0 | 1.198 | 1.198 |
 
-De los 1.219 casos reabiertos, 38 tienen nuevos éxitos (1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart).
+De los 1.219 casos reabiertos, 44 tienen nuevos éxitos (1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones).
 Sigue en revisión uno de los 31 fallos P0. Los 23 casos B18 previamente
 abiertos cuentan con éxitos integrados verificados en `300eaf6d`.
 
-**Siguiente lote.** Comprobar la distribución del tráfico en 471–476. Repetir 1192 y 1193 en la compilación final.
+**Siguiente lote.** Mantener el fallo de 1011 hasta independizar la reserva del dispositivo. Repetir 1192 y 1193 en la compilación final.

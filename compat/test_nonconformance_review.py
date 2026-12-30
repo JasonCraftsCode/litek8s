@@ -293,11 +293,15 @@ class RegressionReview(unittest.TestCase):
             self.assertEqual(rows[i]["state"], "component")
         for i in (225, 550, 552):
             self.assertEqual(rows[i]["state"], "fixture")
-        for i in (431, 432, 910, 1072, 1073, 1074, *range(470, 477)):
+        for i in (431, 432, 910, 1072, 1073, 1074, 470):
             self.assertEqual(rows[i]["state"], "capability")
         self.assertEqual(rows[296]["assessed"], "skipped")
         self.assertEqual(rows[1072]["assessed"], "failed")
         self.assertIn("runningpods", rows[1072]["reason"])
+        for i in range(471, 477):
+            self.assertEqual(rows[i]["assessed"], "failed")
+            self.assertEqual(rows[i]["pass_config"], "E-proxy-zones")
+            self.assertEqual(rows[i]["pass_revision"], "9154b67d")
         for i in range(470, 477):
             self.assertEqual(rows[i]["ci_reason_skip"], 44)
             self.assertEqual(rows[i]["ci_passed"], 0)

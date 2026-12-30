@@ -6139,23 +6139,58 @@ inventory and teardown passed with seed 137003 and one worker.
 This result covers the external proxy only.
 Report SHA-256 `6db461e793172564bb0b0f5085fbda2b4253667d3dd9f726e561e7b938a73f7e`.
 
+### Traffic distribution with external kube-proxy
+
+Cases 471–476 passed together on `9154b67d` with E-proxy-zones.
+Both [v1.33.13](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/network/traffic_distribution.go)
+and [v1.37.3](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/network/traffic_distribution.go#L52-L158)
+require three zones. Cases 471, 472 and 475 need at least two
+schedulable nodes per zone. Each case had 44 explicit historical skips.
+The original controller omitted locality hints. The new regression
+first observed a missing zone for a ready endpoint. An isolated API
+check also confirmed relabeling and preference removal.
+
+Use six schedulable crun nodes on Fedora KVM. Set two nodes per
+`topology.kubernetes.io/zone` value before starting upstream kube-proxy
+v1.37.3 in external iptables mode. Verify exclusive ownership, zone
+synchronization and no restarts on every node. With seed 137003 and
+one worker, the endpoint zones and ready-endpoint `forZones` matched.
+Only PreferSameNode also requested `forNodes`. Check the actual replies.
+
+| Case | Preference | Clients | Recorded replies |
+| --- | --- | ---: | ---: |
+| 471 | PreferClose | 4 | 44 |
+| 472 | PreferSameZone | 4 | 64 |
+| 473 | PreferClose | 3 | 33 |
+| 474 | PreferSameZone | 3 | 37 |
+| 475 | PreferSameNode with zone fallback | 4 | 44 |
+| 476 | PreferSameNode after endpoint loss | 2 | 66 |
+
+For 476 the affected client recorded 11 local replies, 11 fallback
+replies and 11 replies from the local replacement. One fallback reply
+arrived during proxy convergence after readiness. Live checks, strict
+JUnit, inventory drain and teardown passed. No guest reported OOM.
+The bundled proxy limitation and the separate Auto allocator in 470
+remain outside these results. Report SHA-256
+`e13c0484b3ddd57690e0f9a1186ab749b781b9eaa931b3d5009e4127b0a898e7`.
+
 ### Checkpoint
 
-**1,385 litek8s candidates, 7 active reviews, 0 exclusions awaiting confirmation and 0 open cases.**
-Of 637 campaign passes, 113 overlap the 861 credited
+**1,391 litek8s candidates, 1 active review, 0 exclusions awaiting confirmation and 0 open cases.**
+Of 643 campaign passes, 113 overlap the 861 credited
 [historical passes](../../compat/NONCONFORMANCE.md). Of the original
-1,777 cases, 418 have new passes and 1,359 have scope decisions.
+1,777 cases, 424 have new passes and 1,353 have scope decisions.
 These figures span revisions. No full sweep ran.
 
 | Route | With a pass | Without a pass | Total |
 | --- | ---: | ---: | ---: |
-| Bundled | 1,064 | 123 | 1,187 |
-| Extended | 321 | 38 | 359 |
-| Planned subtotal | 1,385 | 161 | 1,546 |
+| Bundled | 1,064 | 117 | 1,181 |
+| Extended | 327 | 38 | 365 |
+| Planned subtotal | 1,391 | 155 | 1,546 |
 | Review | 0 | 1,198 | 1,198 |
 
-Of 1,219 reopened cases, 38 have new passes (1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart).
+Of 1,219 reopened cases, 44 have new passes (1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones).
 One of 31 P0 failures remains under review. All 23 previously open B18
 cases have verified bundled passes on `300eaf6d`.
 
-**Next batch.** Check traffic distribution in 471–476. Repeat 1192 and 1193 on the release build.
+**Next batch.** Keep 1011 failed pending independent device ownership. Repeat 1192 and 1193 on the release build.
