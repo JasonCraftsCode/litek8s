@@ -6080,7 +6080,7 @@ local y una segunda comprobación lo excluye.
 | 38 SSD locales de GCE | Ambas versiones seleccionan un SSD SCSI con sistema de archivos montado en [el directorio de dispositivos de GCE](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/utils/local.go#L278-L281). Un directorio en el disco virtual no verifica este hardware. 34 ID tienen 22 omisiones con motivo cada uno y cuatro carecen de resultado específico. |
 | 16 pruebas de otros proveedores | 37, 38, 87, 98 y 101 necesitan operaciones del plano de control. 104, 140, 142, 316, 568 y 1071 requieren red, registro o nodos del proveedor. 1065–1067 necesitan hardware NVIDIA, 1535 requiere rechazo de EBS y 2703 recuperación de PD tras un apagado. Trece tienen éxitos en Kubernetes. |
 
-Los 93 casos de OpenStack y Cinder siguen activos para evaluar un entorno local.
+La [prueba local de migración](#requisito-de-migración-de-cinder) cubre los 93 casos de OpenStack y Cinder.
 
 ### Funciones opcionales y controles predeterminados
 
@@ -6143,9 +6143,35 @@ y los discos. El manifiesto privado
 `/var/tmp/lk-unstage.TB3oACve/CONTENTS.sha256` cubre 504 archivos.
 Su SHA-256 es `b94264a14f372ae3c3966eff7530d7f6de28ba3190bb81181afe9d5112614698`.
 
+### Requisito de migración de Cinder
+
+Los 89 [casos del controlador Cinder](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/drivers/in_tree.go#L765-L820)
+y las dos combinaciones de parámetros de OpenStack en [1534](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/volume_provisioning.go#L183-L211)
+usan `kubernetes.io/cinder`. Tanto [v1.33.13](https://github.com/kubernetes/kubernetes/blob/v1.33.13/pkg/controller/volume/persistentvolume/pv_controller.go)
+como [v1.37.3](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/controller/volume/persistentvolume/pv_controller.go#L1815-L1832)
+traducen ese nombre antes de avisar al aprovisionador. De los 89 casos,
+79 tienen omisiones justificadas en CI y diez carecen de resultados
+específicos. En 1534 el éxito local anterior no ejecutó ninguna
+combinación aplicable. Los 159 informes de CI carecen de resultado.
+
+Un servidor de API desechable en `23086f62` con CSI activo, sin nodos
+ni aprovisionador recibió dos clases Immediate y dos solicitudes de
+sistema de archivos de 1 GiB. Ambas quedaron Pending como se esperaba.
+El [controlador](../../../src/kube/controllers/csi.rs) copió literalmente
+el aprovisionador de cada clase en las anotaciones estable y beta.
+La solicitud integrada conservó `kubernetes.io/cinder`. Solo el control
+nativo anunció `cinder.csi.openstack.org`. Ninguna solicitud tenía
+anotación de migración.
+
+Se confirman estas 90 exclusiones de entorno. DevStack por sí solo no
+aporta la traducción. Antes de ejecutar estos casos en OpenStack, verificar
+la migración, la conexión, los datos tras reconectar y la recuperación
+del volumen. Siguen activos 1530–1532. Exigen un proveedor admitido pero
+la clase predeterminada puede usar CSI nativo. No se añadió ningún éxito.
+
 ### Punto de control
 
-**1.376 candidatos de litek8s, 598 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos abiertos.**
+**1.376 candidatos de litek8s, 508 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos abiertos.**
 De los 628 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
 casos iniciales, 409 tienen éxitos nuevos y 1.368 una decisión de alcance.

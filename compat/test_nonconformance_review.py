@@ -25,7 +25,7 @@ class RegressionReview(unittest.TestCase):
         active = export()
         confirmed = export("confirmed")
         self.assertEqual(set(confirmed.values()), {"confirmed"})
-        self.assertEqual(len(confirmed), 178 + 31 + 472 + 89)
+        self.assertEqual(len(confirmed), 178 + 31 + 472 + 89 + 90)
         self.assertTrue({"429", "559", "1176", "1178", "1179", "1180", "1181"} <= confirmed.keys())
         self.assertTrue({"1011", "2609", "549"} <= active.keys())
         self.assertEqual(set(active.values()), {"active"})
@@ -69,13 +69,22 @@ class RegressionReview(unittest.TestCase):
                 self.assertFalse(row["pass_revision"])
                 self.assertTrue(row["evidence"] and row["reason"] and row["reopen"])
 
-    def test_provider_exclusions_require_an_incompatible_provider_or_gce_disk(self):
+    def test_provider_exclusions_require_provider_hardware_or_migration(self):
         queue = review.revisit(review.read("revisit"), review.review())
         providers = [r for r in queue if r["phase"] == "Providers"]
         for r in providers:
             with self.subTest(case=r["id"]):
                 if r["area"] == "Local OpenStack and Cinder":
-                    self.assertEqual(r["review_state"], "active")
+                    if r["id"] in (1530, 1531, 1532):
+                        self.assertEqual(r["review_state"], "active")
+                        self.assertIn("DynamicProvisioner Default", r["spec"])
+                    else:
+                        self.assertEqual(r["review_state"], "confirmed")
+                        if r["id"] == 1534:
+                            self.assertEqual(r["assessed"], "unverified")
+                        else:
+                            self.assertIn("[Driver: cinder] [Provider:openstack]", r["spec"])
+                            self.assertIn("kubernetes.io/cinder", r["reason"])
                     continue
                 self.assertEqual(r["review_state"], "confirmed")
                 if r["area"] == "GCE local SSD":

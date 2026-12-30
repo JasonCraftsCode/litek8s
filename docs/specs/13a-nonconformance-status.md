@@ -5690,7 +5690,7 @@ list includes local and a second check excludes it.
 | 38 GCE local SSD | Both pins select a mounted SCSI filesystem SSD under [the GCE device directory](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/utils/local.go#L278-L281). A directory on the guest disk cannot verify this hardware. 34 IDs have 22 reasoned skips each and four have no specific outcome. |
 | 16 other provider checks | 37, 38, 87, 98 and 101 need control plane operations. 104, 140, 142, 316, 568 and 1071 require provider-specific networking, registry or node setup. 1065–1067 need NVIDIA hardware, 1535 needs EBS rejection and 2703 needs PD shutdown recovery. Thirteen have upstream passes. |
 
-The 93 OpenStack and Cinder cases stay active for a local fixture review.
+The [local migration check](#cinder-migration-precondition) covers the 93 OpenStack and Cinder cases.
 
 ### Optional features and default controls
 
@@ -5748,9 +5748,34 @@ mounts, sockets, guests and disks were removed. The private manifest
 `/var/tmp/lk-unstage.TB3oACve/CONTENTS.sha256` covers 504 files.
 Its SHA-256 is `b94264a14f372ae3c3966eff7530d7f6de28ba3190bb81181afe9d5112614698`.
 
+### Cinder migration precondition
+
+The 89 [Cinder driver cases](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/drivers/in_tree.go#L765-L820)
+and both OpenStack parameter sets in [1534](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/volume_provisioning.go#L183-L211)
+use `kubernetes.io/cinder`. Both [v1.33.13](https://github.com/kubernetes/kubernetes/blob/v1.33.13/pkg/controller/volume/persistentvolume/pv_controller.go)
+and [v1.37.3](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/controller/volume/persistentvolume/pv_controller.go#L1815-L1832)
+translate that name before notifying the provisioner. Of the 89,
+79 have archived CI skips with reasons and ten have unspecified results.
+For 1534 the old local pass ran no matching parameters. All 159 CI
+reports are unspecified.
+
+A disposable API server on `23086f62` with CSI enabled, no nodes and
+no provisioner received two Immediate classes and 1 GiB filesystem
+claims. Both claims stayed Pending as expected. The [controller](../../src/kube/controllers/csi.rs)
+copied the provisioner from each class verbatim to both stable
+and beta annotations. The in-tree claim kept `kubernetes.io/cinder`.
+Only the native control advertised `cinder.csi.openstack.org`. Neither
+claim carried a migration annotation.
+
+Confirm these 90 fixture exclusions. A DevStack backend alone cannot
+supply the missing translation. Before running these cases on OpenStack,
+verify migration, then attachment, data across reattachment and reclaim.
+Keep 1530–1532 active. Their provider guard still applies but the default
+class can use native CSI. No upstream pass was added.
+
 ### Checkpoint
 
-**1,376 litek8s candidates, 598 active reviews, 0 exclusions awaiting confirmation and 0 open cases.**
+**1,376 litek8s candidates, 508 active reviews, 0 exclusions awaiting confirmation and 0 open cases.**
 Of 628 campaign passes, 113 overlap the 861 credited
 [historical passes](../../compat/NONCONFORMANCE.md). Of the original
 1,777 cases, 409 have new passes and 1,368 have scope decisions.
