@@ -63,26 +63,8 @@ def validate(rows):
 
 
 def selection_fixture(row):
-    # Historical profiles stay immutable. Only the reviewed native cases
-    # can use a registered export. Keep protocols and disruptions separate.
-    i = int(row["id"])
-    if i == 1533:
-        return "external-provisioner-rbac"
-    if i in (1073, 1074):
-        return "nfs-outage"
-    if i in (2564, 2565, 2566):
-        return "nfs-static-restart"
-    if 2574 <= i <= 2584 and i != 2577:
-        return "nfs-static"
-    if 2329 <= i <= 2453:
-        offset = 63 if i >= 2391 else 0
-        protocol = "nfs4" if offset else "nfs3"
-        case = i - offset
-        if case in (2343, 2354, 2355, 2364):
-            return f"{protocol}-cri-recovery" if case == 2343 else f"{protocol}-worker-restart"
-        if case in (2329, 2332, *range(2338, 2360), *range(2367, 2372), 2374, 2375, 2376,
-                    2379, 2380, 2381, *range(2383, 2391)):
-            return f"{protocol}-native"
+    if fixture := setup.nfs_fixture(int(row["id"])):
+        return fixture
     # Preserve historical profiles. Only reviewed controls can run without
     # the unsupported source, and their fixture prerequisites can differ.
     if row["profile"] == "infrastructure":

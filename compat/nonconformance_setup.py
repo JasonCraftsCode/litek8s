@@ -58,8 +58,6 @@ def storage(i, row):
     mock = row["profile"] == "csi-mock"
     if 1120 <= i <= 1122:
         return "bundled", "", "Use default CSI support. Keep the requested driver absent for the scheduling checks."
-    if i == 1533:
-        return "extension", "External NFS provisioner", "Also needs provisioner RBAC and in-tree NFS support."
     if 2681 <= i <= 2699:
         return ("fixture", "CSI hostpath in the recorded fixture",
                 "Requires volume metrics from the specified component. A storage driver alone is insufficient.")
@@ -139,12 +137,66 @@ def devices(i):
     return "extension", driver, note
 
 
+def nfs_fixture(i):
+    # Historical profiles stay immutable. Only the reviewed native cases
+    # can use a registered export. Keep protocols and disruptions separate.
+    if i == 1533:
+        return "external-provisioner-rbac"
+    if i in (1073, 1074):
+        return "nfs-outage"
+    if i in (2564, 2565, 2566):
+        return "nfs-static-restart"
+    if 2574 <= i <= 2584 and i != 2577:
+        return "nfs-static"
+    if 2329 <= i <= 2453:
+        offset = 63 if i >= 2391 else 0
+        protocol = "nfs4" if offset else "nfs3"
+        case = i - offset
+        if case in (2343, 2354, 2355, 2364):
+            return f"{protocol}-cri-recovery" if case == 2343 else f"{protocol}-worker-restart"
+        if case in (2329, 2332, *range(2338, 2360), *range(2367, 2372), 2374, 2375, 2376,
+                    2379, 2380, 2381, *range(2383, 2391)):
+            return f"{protocol}-native"
+    return None
+
+
+def nfs_requirements(i, fixture):
+    if fixture == "nfs-outage":
+        return ("fixture", "NFS server and node clients",
+                "Use the local SSH provider and a registered inline export. The test expects client deletion "
+                "to fail during the outage and checks the kubelet Pod directory after recovery.")
+    if fixture == "external-provisioner-rbac":
+        return ("extension", "External NFS provisioner",
+                "Use the upstream role binding. Verify Filesystem PV, claim binding and external deletion. No client I/O.")
+    if fixture in ("nfs-static", "nfs-static-restart"):
+        restart = (" Use local SSH and restart the worker independently of the API."
+                   if fixture == "nfs-static-restart" else "")
+        return ("fixture", "NFS server and node clients",
+                "Use the stock server Pod. For consumers register the actual PV UID and v3 /exports endpoint. "
+                "Verify the requested transition, I/O or final unmount." + restart)
+    components = "External NFS provisioner, NFS server and node clients"
+    if i in (2387, 2450):
+        return ("fixture", components,
+                "Check rejection of block mode after both objects bind. Require a FailedMount event for the "
+                "raw device. SELinux rejection also leaves the Pod Pending and cannot qualify.")
+    protocol = "3" if fixture.startswith("nfs3-") else "4.0"
+    note = (f"Register the stock export for TCP vers={protocol}. Use enforcing workers for labeled Pods. "
+            "Verify each client mount by Pod UID, the requested assertions, unmount and reclaim.")
+    if fixture.endswith("-worker-restart"):
+        note += " Use local SSH with a separate worker service and check PID and heartbeat."
+    if fixture.endswith("-cri-recovery"):
+        note += " Requires crictl and the actual kubelet volume-subpaths layout for the disruption."
+    return "fixture", components, note
+
+
 def requirements(row):
     i = int(row["id"])
     p = row["profile"]
     gate = platform(i, row["spec"])
     if gate:
         return gate
+    if fixture := nfs_fixture(i):
+        return nfs_requirements(i, fixture)
     if p == "upstream" or i in (9, 10):
         return "excluded", "", "Upstream or driver excludes this combination. See requirement and note."
     if "[FeatureGate:AtomicWriteVolumeUserFields]" in row["spec"]:
@@ -188,8 +240,7 @@ def requirements(row):
                     "node agent. Verify a new PID and heartbeat, data recovery or UID mount removal after deletion.")
         if i == 2679:
             return "fixture", "Kind and CSI", "Requires static Pod manifests and control over kubelet shutdown."
-        extra = "NFS server and client" if 2564 <= i <= 2566 else ""
-        return ("fixture", extra,
+        return ("fixture", "",
                 "Needs a separately restartable kubelet and SSH. The native node agent is integrated.")
     if p == "unsupported":
         if i == 1536:
@@ -241,8 +292,6 @@ def requirements(row):
         return "extension", "External LoadBalancer controller", "Verify UDP or cleanup finalizers as specified by the test."
     if i == 549:
         return "extension", "Image credential provider", "Configure the node credential executable and a private registry."
-    if i in (1073, 1074):
-        return "feature", "NFS server and node clients", "Requires NFS mount support and a controlled server outage."
     if 2609 <= i <= 2615:
         return ("feature", "Local PV filesystem preparation",
                 "Requires native formatting and mounting of a blank, explicitly assigned disposable loop device. "

@@ -180,6 +180,14 @@ class DeploymentTests(unittest.TestCase):
         fixtures = {"nfs-outage", "external-provisioner-rbac", "nfs-static", "nfs-static-restart"}
         fixtures.update(f"nfs{v}-{mode}" for v in (3, 4) for mode in ("native", "worker-restart", "cri-recovery"))
         self.assertEqual({i for i, row in rows.items() if catalog.selection_fixture(row) in fixtures}, original)
+        self.assertEqual({i for i in original if rows[i]["setup"] == "fixture"}, original - {1533})
+        self.assertEqual(rows[1533]["setup"], "extension")
+        self.assertIn("vers=3", rows[2359]["setup_note"])
+        self.assertIn("vers=4.0", rows[2422]["setup_note"])
+        self.assertIn("heartbeat", rows[2427]["setup_note"])
+        self.assertIn("crictl", rows[2343]["setup_note"])
+        for i in (2387, 2450):
+            self.assertIn("FailedMount", rows[i]["setup_note"])
         for ids in ("2359,2422", "2359,2364", "2343,2359", "2329,1533", "2364,2427", "2330"):
             with self.subTest(ids=ids), patch("sys.argv", ["catalog", "--focus", "--ids", ids]), \
                     contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
