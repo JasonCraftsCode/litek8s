@@ -5562,6 +5562,47 @@ políticas, los invitados y los 11 puertos del entorno. En Fedora
 `/var/tmp/lk-capacity.b1ChTXby/CONTENTS.sha256` cubre 574 entradas.
 SHA-256 `5f322ca8085ea785aa1400c07058e0a611bdbde77d0931f3b848039ce9c184f1`.
 
+### Limpieza CSI tras un error al retirar el volumen
+
+Tanto [v1.33.13](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/storage/csimock/csi_node_stage_error_cases.go#L237-L306)
+como [v1.37.3](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_node_stage_error_cases.go#L236-L320)
+esperan el borrado del primer Pod antes de crear otro con la misma
+solicitud. El simulador rechaza NodeUnstageVolume hasta que se ejecute
+el segundo Pod. El caso 1215 usa InvalidArgument y el 1216 usa
+DeadlineExceeded. Cada uno tiene 23 éxitos de CI archivados. Ambas
+selecciones sin conexión coincidieron con una sola prueba.
+
+En Fedora, el caso 1215 falló con `cedd528a`, el auxiliar de montaje de
+`4d7777ef`, la semilla 137003 y un ejecutor. El primer Pod llegó a
+Running. La identidad del montaje coincidió en el origen, el destino y
+el consumidor. NodeUnpublishVolume tuvo éxito y desapareció el destino.
+Quedó el directorio de preparación. Tras 73 respuestas InvalidArgument,
+`storage.litek8s.dev/csi-pod-cleanup` seguía bloqueando el borrado. La
+espera agotó los 300 segundos sin crear el segundo Pod. El ejecutor,
+Ginkgo, el verificador en vivo, el resumen y JUnit estricto terminaron
+con código 1. Se interrumpió la limpieza posterior al fallo y quedaron
+recursos en la API. Sin retirar finalizadores, se eliminaron la política,
+los invitados y sus discos y se liberaron los 11 puertos. El manifiesto
+de Fedora `/var/tmp/lk-unstage.XEaTXblW/CONTENTS.sha256` contiene 339 entradas.
+SHA-256 `d19dbcfe4696bb5dffdc625b5d7011506f9d5fd9da302a91aa6fe9bcdd30c5eb`.
+
+El caso 1216 no se ejecutó. Ambos siguen en revisión. Sin VolumeAttachment,
+el [controlador](../../../src/kube/controllers/csi.rs) usa el Pod protegido
+para impedir que el volumen se recupere antes de tiempo. Antes de liberar
+el Pod hay que conservar esa protección en el PV y el PVC durante los
+reinicios hasta que el nodo confirme la retirada o transfiera el uso
+al siguiente consumidor.
+
+Dos [pruebas locales de regresión](../../../src/kube/agent/csi/block_tests.rs)
+cubren ambos errores. Antes de `f0ad4eca`, un error de retirada dejaba
+publicado otro volumen independiente. La limpieza ya libera ese volumen
+y conserva la operación fallida para reintentarla tras el reinicio.
+El control de `4fab15c0` muestra que si un segundo consumidor llega
+al nodo, vuelve a preparar el mismo volumen. Repetir la limpieza del
+primero conserva el montaje hasta que lo libera el segundo. Pasaron las
+34 pruebas CSI locales del nodo. Ningún control verifica el borrado en
+la API ni un montaje real.
+
 ### Punto de control
 
 **1.341 candidatos de litek8s, 1.202 revisiones activas, 178 exclusiones pendientes de confirmación y 23 casos B18 sin verificar.**
@@ -5581,7 +5622,7 @@ De los 1.219 casos reabiertos, diez pasaron con el proxy externo y
 siete con el auxiliar CSI. Siguen en revisión 24 de los 31 fallos P0.
 Los 23 casos B18 quedan fuera de ambas colas.
 
-**Siguiente lote.** Probar 1215 y 1216 con el auxiliar CSI. Tras un error
-de NodeUnstage, verificar que el segundo Pod vuelva a preparar el volumen
-y que el último consumidor lo libere. Conservar la secuencia de llamadas
-y los UID de ambos Pods.
+**Siguiente lote.** Probar el caso 1185 sin redimensionador. Verificar la
+solicitud de 6Gi y que no cambien las capacidades del PV y el PVC durante
+dos minutos. Repetir 1215 y 1216 tras separar la protección del volumen
+del ciclo de vida del Pod.

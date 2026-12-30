@@ -5216,6 +5216,43 @@ guests and 11 fixture ports were released. Fedora
 `/var/tmp/lk-capacity.b1ChTXby/CONTENTS.sha256` covers 574 entries.
 SHA-256 `5f322ca8085ea785aa1400c07058e0a611bdbde77d0931f3b848039ce9c184f1`.
 
+### CSI cleanup after a failed unstage
+
+Both [v1.33.13](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/storage/csimock/csi_node_stage_error_cases.go#L237-L306)
+and [v1.37.3](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_node_stage_error_cases.go#L236-L320)
+wait for deletion of the first Pod before creating another on the same
+claim. The mock rejects NodeUnstageVolume until the second Pod runs.
+Case 1215 uses InvalidArgument and 1216 uses DeadlineExceeded. Each
+has 23 archived CI passes. Both selected exactly one test offline.
+
+On Fedora, 1215 failed on `cedd528a` with the `4d7777ef` mount helper,
+seed 137003 and one worker. The first Pod reached Running with matching
+source, target and consumer mount identities. NodeUnpublishVolume
+succeeded and the target disappeared. The staging directory remained.
+After 73 InvalidArgument responses, `storage.litek8s.dev/csi-pod-cleanup`
+still held deletion. The 300-second wait expired before the second Pod
+was created. Driver, Ginkgo, live checker, summary and strict JUnit all
+exited 1. Deferred cleanup was interrupted after failure and the API
+did not drain. No finalizers were removed. Policy, guests, disks and all
+11 ports were released. Fedora manifest
+`/var/tmp/lk-unstage.XEaTXblW/CONTENTS.sha256` contains 339 entries.
+SHA-256 `d19dbcfe4696bb5dffdc625b5d7011506f9d5fd9da302a91aa6fe9bcdd30c5eb`.
+
+Case 1216 did not run. Both remain under review. Without a VolumeAttachment,
+the [controller](../../src/kube/controllers/csi.rs) relies on the protected
+Pod to prevent premature reclaim. Releasing the Pod first requires a
+durable hold on the PV and claim across restarts until the node confirms
+unstage or transfers responsibility to the next consumer.
+
+Two [local regression tests](../../src/kube/agent/csi/block_tests.rs)
+exercise both errors. Before `f0ad4eca`, a failed unstage left a second,
+unrelated volume published. Cleanup now releases that volume and retains
+the failed stage for retry after restart. The control in `4fab15c0`
+shows that if a second consumer reaches the node, it stages the same
+volume again. Replaying the first consumer's journal leaves this stage
+alone until the second consumer releases it. All 34 node CSI tests
+passed locally. Neither control verifies API deletion or a live mount.
+
 ### Checkpoint
 
 **1,341 litek8s candidates, 1,202 active reviews, 178 exclusions awaiting confirmation and 23 unverified B18 cases.**
@@ -5235,7 +5272,6 @@ Of 1,219 reopened cases, ten passed with the external proxy and seven
 with the CSI helper. Of 31 P0 failures, 24 remain under review. The
 23 B18 cases remain outside both queues.
 
-**Next batch.** Pilot 1215 and 1216 with the CSI helper. After a
-NodeUnstage error, verify that the second Pod stages the volume again
-and the last consumer releases it. Retain the call sequence and both
-Pod UIDs.
+**Next batch.** Check 1185 without a resizer. Verify the 6Gi request
+and unchanged PV and PVC capacities over two minutes. Revisit 1215 and
+1216 after separating volume protection from the Pod lifetime.
