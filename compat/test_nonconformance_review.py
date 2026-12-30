@@ -96,6 +96,16 @@ class RegressionReview(unittest.TestCase):
         for i in (2577, 2075, 2081, 2306):
             self.assertIn(rows[i]["state"], ("open", "candidate"))
 
+    def test_snapshot_metrics_require_clean_mock_reclaim(self):
+        rows = review.review()
+        for i in (1221, 1222):
+            self.assertEqual(rows[i]["state"], "fixture")
+            self.assertEqual(rows[i]["assessed"], "skipped")
+            self.assertIn("stock v1.37.3", rows[i]["reason"])
+            self.assertIn("Released PVs", rows[i]["reason"])
+            self.assertIn("before driver teardown", rows[i]["reopen"])
+            self.assertIn("csimock/base.go", rows[i]["evidence"])
+
     def test_public_ipv6_requires_a_route_beyond_the_dual_stack_cluster(self):
         case = review.review()[426]
         self.assertEqual(case["state"], "fixture")
