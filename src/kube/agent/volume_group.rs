@@ -30,6 +30,10 @@ pub(crate) struct Lease {
 }
 
 impl Lease {
+    pub(super) fn matches_file(&self, file: &File) -> bool {
+        file.metadata().is_ok_and(|meta| identity(&meta) == self.root)
+    }
+
     pub(super) fn matches(&self, path: &Path) -> bool {
         path.metadata().is_ok_and(|meta| identity(&meta) == self.root)
     }
@@ -127,11 +131,34 @@ fn set_group_within_mount(file: &File, gid: u32, mask: u32, root_mount: u64, loc
     })
 }
 
+pub(super) fn check_file_type(file: &File, label: &str) -> Result<()> {
+    let mut bytes = [0u8; 4096];
+    // SAFETY: the descriptor and writable byte buffer remain live for the call.
+    let n = unsafe { libc::fgetxattr(file.as_raw_fd(), c"security.selinux".as_ptr(), bytes.as_mut_ptr().cast(), bytes.len()) };
+    if n < 0 {
+        return Err(std::io::Error::last_os_error()).context("read static local volume SELinux context");
+    }
+    let existing = std::str::from_utf8(&bytes[..n as usize])?;
+    let expected = label.split(':').nth(2).context("missing container file type")?;
+    ensure!(existing.split(':').nth(2) == Some(expected),
+        "static local PV must be provisioned with SELinux type {expected}");
+    Ok(())
+}
+
+pub(super) fn relabel_local(file: &File, label: &str) -> Result<()> {
+    relabel_tree(file, label, true)
+}
+
 pub(super) fn relabel(file: &File, label: &str) -> Result<()> {
+    relabel_tree(file, label, false)
+}
+
+fn relabel_tree(file: &File, label: &str, check_type: bool) -> Result<()> {
     let meta = file.metadata()?;
     ensure!(identity(&meta) != identity(&fs::metadata("/")?) &&
         (meta.is_dir() || meta.is_file() && meta.nlink() == 1), "unsafe SELinux volume root");
     visit(file, mount_id(file)?, Some(0), &|file| {
+        if check_type { check_file_type(file, label)?; }
         // SAFETY: file is pinned for the call. The label length excludes any terminator.
         let rc = unsafe { libc::fsetxattr(file.as_raw_fd(), c"security.selinux".as_ptr(),
             label.as_ptr().cast(), label.len(), 0) };

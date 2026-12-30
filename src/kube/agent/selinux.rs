@@ -1,7 +1,13 @@
 //! Container policy defaults and Pod-lifetime MCS reservations.
 //! The node owns one runtime store. Reserve before publishing any volumes,
 //! and release with the UID directory only after runtime cleanup.
-use std::{collections::BTreeSet, fs, io::Write, path::Path, sync::OnceLock};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::Write,
+    path::Path,
+    sync::OnceLock,
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use rand_core::{OsRng, RngCore};
@@ -191,9 +197,22 @@ fn reserve(dir: &Path, pod: &Value) -> Result<String> {
     lock.lock()?;
     let read = |path: &Path| -> Result<Option<Reservation>> {
         match fs::read(path.join(RECORD)) {
-            Ok(data) => Ok(Some(
-                serde_json::from_slice(&data).context("invalid MCS reservation")?,
-            )),
+            Ok(data) => {
+                let r: Reservation =
+                    serde_json::from_slice(&data).context("invalid MCS reservation")?;
+                let pair = r
+                    .level
+                    .strip_prefix("s0:c")
+                    .and_then(|s| s.split_once(",c"))
+                    .and_then(|(a, b)| Some((a.parse::<u16>().ok()?, b.parse::<u16>().ok()?)));
+                ensure!(
+                    pair.is_some_and(|(a, b)| a < b
+                        && b < 1024
+                        && r.level == format!("s0:c{a},c{b}")),
+                    "invalid reserved MCS pair"
+                );
+                Ok(Some(r))
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
         }
@@ -281,6 +300,65 @@ pub(super) fn labels(
     Ok(Some(label))
 }
 
+/// Pin a local PV's device and inode to one label for all concurrent
+/// consumers, including aliases and consumers adopted after an agent restart.
+/// Persist before changing any inode. Normal UID cleanup releases the claim.
+#[cfg(any(test, target_os = "linux"))]
+fn reserve_volume(dir: &Path, identity: &str, label: &str) -> Result<()> {
+    const RECORD: &str = ".selinux-volumes.json";
+    let pods = dir.parent().context("missing Pod directory")?;
+    let lock = fs::File::open(pods)?;
+    lock.lock()?;
+    let mut ours = BTreeMap::new();
+    for entry in fs::read_dir(pods)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let path = entry.path();
+        let records: BTreeMap<String, String> = match fs::read(path.join(RECORD)) {
+            Ok(data) => {
+                serde_json::from_slice(&data).context("invalid local volume label record")?
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        ensure!(
+            records.get(identity).is_none_or(|v| v == label),
+            "conflicting SELinux labels of volume {identity}"
+        );
+        if path == dir {
+            ours = records;
+        }
+    }
+    if ours.insert(identity.into(), label.into()).is_none() {
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        serde_json::to_writer(&mut tmp, &ours)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(dir.join(RECORD))?;
+        fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn local_volume(root: &fs::File, dir: &Path, label: &str, managed: bool) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = root.metadata()?;
+    ensure!(meta.is_dir(), "local SELinux volume is not a directory");
+    // Static local PVs can point anywhere. Require the administrator to
+    // designate the tree as container data before changing its categories.
+    if !managed {
+        super::volume_group::check_file_type(root, label)?;
+    }
+    reserve_volume(dir, &format!("{}:{}", meta.dev(), meta.ino()), label)?;
+    if managed {
+        super::volume_group::relabel(root, label)
+    } else {
+        super::volume_group::relabel_local(root, label)
+    }
+}
+
 /// Call only for runtime-owned roots, never a Pod-provided bind source.
 pub(super) fn relabel(path: &Path, label: &str) -> Result<()> {
     #[cfg(target_os = "linux")]
@@ -361,6 +439,22 @@ mod tests {
     }
 
     #[test]
+    fn selinux_local_pv_recovery_prevents_relabeling_a_live_alias() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (a, b) = (root.path().join("a"), root.path().join("b"));
+        fs::create_dir(&a)?;
+        fs::create_dir(&b)?;
+        reserve_volume(&a, "1:8", "a")?;
+        reserve_volume(&a, "1:9", "b")?;
+        reserve_volume(&b, "1:8", "a")?;
+        assert!(reserve_volume(&b, "1:9", "a").is_err());
+        fs::remove_dir_all(&a)?;
+        reserve_volume(&b, "1:9", "a")?;
+        assert!(reserve_volume(&b, "1:8", "b").is_err());
+        Ok(())
+    }
+
+    #[test]
     fn selinux_reservations_survive_reconstruction_and_reject_corruption() -> Result<()> {
         let root = tempfile::tempdir()?;
         let pod = json!({"spec":{"containers":[{}]}});
@@ -368,6 +462,8 @@ mod tests {
         let level = reserve(&a, &pod)?;
         assert_eq!(reserve(&a, &pod)?, level);
         assert_ne!(reserve(&root.path().join("b"), &pod)?, level);
+        fs::write(a.join(".selinux.json"), r#"{"level":"s0","explicit":[]}"#)?;
+        assert!(reserve(&a, &pod).is_err());
         fs::write(a.join(".selinux.json"), "broken")?;
         assert!(reserve(&root.path().join("c"), &pod).is_err());
         fs::remove_dir_all(a)?;

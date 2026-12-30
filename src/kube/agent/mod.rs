@@ -1277,7 +1277,9 @@ impl<R: PodRuntime> Agent<R> {
         // and subpath mounts. remove_dir_all would follow a bind that is still
         // journaled or still held by a container remove that has to be retried.
         // The journal file itself stays at the node root either way.
-        let overlaps = pod_dir_overlaps_kubelet(&self.config.root_dir);
+        // MCS and local volume reservations must also outlive every
+        // retained runtime object and every pending CSI cleanup.
+        let overlaps = pod_dir_overlaps_kubelet(&self.config.root_dir) || selinux::enabled();
         let journal = if overlaps {
             self.csi.as_ref().map_or_else(|| Some(HashSet::new()), |csi| csi.journal_pods())
         } else {

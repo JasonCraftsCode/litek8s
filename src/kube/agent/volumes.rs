@@ -1003,11 +1003,32 @@ impl<R: PodRuntime> Agent<R> {
                 let root = match &prepared {
                     Prepared::Named { volume, .. } => self.runtime().volume_path(volume),
                     Prepared::Dir(dir) => Some(dir.clone()),
+                    #[cfg(target_os = "linux")]
+                    Prepared::Static { path, host_path_type: None, lease: Some(_), .. } => Some(PathBuf::from(path)),
                     _ => None,
                 };
                 if let Some(root) = root && let Some(label) = super::selinux::volume_label(pod, pod_dir, &name, false)
                     .map_err(|e| format!("{e:#}"))? {
-                    tokio::task::spawn_blocking(move || super::selinux::relabel(&root, &label)).await
+                    #[cfg(target_os = "linux")]
+                    let local = match &prepared {
+                        Prepared::Static { lease: Some(lease), .. } => Some((pod_dir.to_owned(), Some(lease.clone()))),
+                        Prepared::Named { claim: Some(_), .. } => Some((pod_dir.to_owned(), None)),
+                        _ => None,
+                    };
+                    tokio::task::spawn_blocking(move || {
+                        #[cfg(target_os = "linux")]
+                        if let Some((dir, lease)) = local {
+                            use std::os::unix::fs::OpenOptionsExt;
+                            let mut options = std::fs::OpenOptions::new();
+                            let flags = libc::O_DIRECTORY | if lease.is_none() { libc::O_NOFOLLOW } else { 0 };
+                            let file = options.read(true).custom_flags(flags).open(root)?;
+                            if let Some(lease) = &lease {
+                                anyhow::ensure!(lease.matches_file(&file), "local volume directory changed");
+                            }
+                            return super::selinux::local_volume(&file, &dir, &label, lease.is_none());
+                        }
+                        super::selinux::relabel(&root, &label)
+                    }).await
                         .map_err(|e| e.to_string())?.map_err(|e| format!("{e:#}"))?;
                 }
             }
