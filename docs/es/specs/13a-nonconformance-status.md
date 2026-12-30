@@ -5603,6 +5603,39 @@ primero conserva el montaje hasta que lo libera el segundo. Pasaron las
 34 pruebas CSI locales del nodo. Ningún control verifica el borrado en
 la API ni un montaje real.
 
+### Contención de subPath en volúmenes locales (B18)
+
+Los 23 casos B18 previamente abiertos de contención de `subPath` en
+volúmenes locales pasaron en Fedora x86_64 con una compilación de
+producción limpia de `300eaf6d` (árbol `923d50dd002e055db44e91a75689f8caefa12f95`,
+`rust:1.100.1-alpine`, locked, PGO, proceso auxiliar independiente).
+No fueron necesarios cambios de código en tiempo de ejecución. Tres
+nodos KVM desechables de Spec 12 integrados (`lk1`, `lk2`, `lk3`,
+Ubuntu 24.04.5 LTS, `v1.37.3+litek8s`, `crun://1.14.1`,
+`bundled-wireguard`, 1 vCPU, 512 MiB de RAM, disco de sistema de 8 GiB
+y disco de datos de 8 GiB cada uno) ejecutaron la suite fijada de
+Kubernetes v1.37.3 con `--nodes 1 --no-serial`.
+
+| Ejecución | Perfil | ID | Resultado (`DryRun=false`) | Semilla | Duración |
+| --- | --- | --- | --- | ---: | --- |
+| `b18-run1` | B18 | `2068–2071` (`blockfs`), `2106–2109` (`dir-bindmounted`), `2143–2146` (`dir-link-bindmounted`), `2180–2183` (`dir-link`), `2217, 2219, 2220` (`dir`), `2292–2295` (`tmpfs`) + control `2224` | 24/24 éxitos (0 fallos, 0 omisiones, 0 ausentes; salida paralela 0) | 137018 | 149,9 s (165 s total) |
+| `b18-controls` | Controles B18 | `2075`, `2113`, `2150`, `2187`, `2224`, `2299` (control positivo `subPath should support existing directory` en los 6 tipos de soporte) | 6/6 éxitos (0 fallos, 0 omisiones, 0 ausentes; salida paralela 0) | 137019 | 40 s |
+
+El éxito de los seis controles positivos de directorio `subPath` en el
+mismo clúster descarta el rechazo genérico de `subPath` observado antes
+en `e6a3b3da` para todos los tipos de soporte local. Las comprobaciones
+posteriores confirmaron cero PV, PVC, Pods, espacios de nombres,
+dispositivos de bucle (`losetup -a`) ni montajes de volúmenes locales
+residuales en `lk1`–`lk3`. Se retiraron limpiamente todos los invitados
+desechables, los túneles SSH y `lanhub`. Se acreditan los 23 ID de B18
+a `300eaf6d` en el [historial de casos](../../../compat/nonconformance-history-v1.37.3.csv).
+
+| Artefacto | SHA-256 |
+| --- | --- |
+| Servidor (`litek8s`, `300eaf6d`) | `f1e2eb11f87c79c7936c58fe532fd84c7ee96bd8e681067fb6c524d5f5cf5fbc` |
+| Shim (`litek8s-shim`, `300eaf6d`) | `8aa9da13c107ef8e30a1ebe28c642b57a2664994abff4eac52e3a41f3cf58b97` |
+| Archivo de evidencia (`target/spec13a/b18-300eaf6d/b18-evidence-300eaf6d.tar.gz`; Fedora `/var/tmp/lk-b18.E2AQz3/b18-evidence-300eaf6d.tar.gz`) | `c5ac4558ae7593acc1b2f67648609e177fa0f5eb7a6bf60eb9d38426ba6cdb17` |
+
 ### Ampliación CSI sin redimensionador
 
 El caso 1185 tiene 44 éxitos de CI archivados. Tanto [v1.33.13](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/storage/csimock/csi_volume_expansion.go#L112-L161)
@@ -5643,22 +5676,23 @@ SHA-256 `4ac99e577095b26792a90ca38c764b0d8516078d3e0eef925ee0bb01525d4376`.
 
 ### Punto de control
 
-**1.342 candidatos de litek8s, 1.201 revisiones activas, 178 exclusiones pendientes de confirmación y 23 casos B18 sin verificar.**
-De los 594 éxitos de la campaña, 113 coinciden con los 861
+**1.365 candidatos de litek8s, 1.201 revisiones activas, 178 exclusiones pendientes de confirmación y 0 casos abiertos.**
+De los 617 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
-casos iniciales, 375 tienen éxitos nuevos y 1.379 una decisión de alcance.
+casos iniciales, 398 tienen éxitos nuevos y 1.379 una decisión de alcance.
 Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 
 | Ruta | Con éxito | Sin éxito | Total |
 | --- | ---: | ---: | ---: |
-| Integrada | 1.040 | 148 | 1.188 |
+| Integrada | 1.063 | 125 | 1.188 |
 | Ampliada | 302 | 54 | 356 |
-| Subtotal planificado | 1.342 | 202 | 1.544 |
+| Subtotal planificado | 1.365 | 179 | 1.544 |
 | Revisión | 0 | 1.200 | 1.200 |
 
 De los 1.219 casos reabiertos, diez pasaron con el proxy externo y
 ocho con el auxiliar CSI. Siguen en revisión 24 de los 31 fallos P0.
-Los 23 casos B18 quedan fuera de ambas colas.
+Los 23 casos B18 previamente abiertos cuentan ahora con éxitos
+integrados verificados en `300eaf6d`.
 
 **Siguiente lote.** Verificar el caso 1184 con el redimensionador y sin
 ampliación en el nodo. Exigir que el PV y el PVC alcancen 6Gi sin cambiar

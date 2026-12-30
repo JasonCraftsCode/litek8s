@@ -5253,6 +5253,36 @@ volume again. Replaying the first consumer's journal leaves this stage
 alone until the second consumer releases it. All 34 node CSI tests
 passed locally. Neither control verifies API deletion or a live mount.
 
+### Local volume subPath containment (B18)
+
+All 23 previously open B18 local volume `subPath` containment cases
+passed on Fedora x86_64 against a fresh bundled release build from
+`300eaf6d` (tree `923d50dd002e055db44e91a75689f8caefa12f95`,
+`rust:1.100.1-alpine`, locked, PGO, separate shim). No runtime code
+changes were needed. Three disposable Spec 12 bundled KVM nodes (`lk1`,
+`lk2`, `lk3`, Ubuntu 24.04.5 LTS, `v1.37.3+litek8s`, `crun://1.14.1`,
+`bundled-wireguard`, 1 vCPU, 512 MiB RAM, 8 GiB OS and 8 GiB data disk
+each) ran the pinned Kubernetes v1.37.3 suite with `--nodes 1 --no-serial`.
+
+| Run | Profile | IDs | Result (`DryRun=false`) | Seed | Duration |
+| --- | --- | --- | --- | ---: | --- |
+| `b18-run1` | B18 | `2068–2071` (`blockfs`), `2106–2109` (`dir-bindmounted`), `2143–2146` (`dir-link-bindmounted`), `2180–2183` (`dir-link`), `2217, 2219, 2220` (`dir`), `2292–2295` (`tmpfs`) + control `2224` | 24/24 passed (0 failed, 0 skipped, 0 missing; parallel exit 0) | 137018 | 149.9s (165s total) |
+| `b18-controls` | B18 controls | `2075`, `2113`, `2150`, `2187`, `2224`, `2299` (positive `subPath should support existing directory` across all 6 backings) | 6/6 passed (0 failed, 0 skipped, 0 missing; parallel exit 0) | 137019 | 40s |
+
+Passing all six positive `subPath` directory controls on the same
+cluster rules out the earlier `e6a3b3da` blanket `subPath` rejection
+caveat for every local backing type. Post-run checks confirmed zero
+leftover PVs, PVCs, Pods, namespaces, loop devices (`losetup -a`), or
+local-volume mounts on `lk1`–`lk3`. All disposable guests, SSH tunnels,
+and `lanhub` were torn down cleanly. Credit all 23 B18 IDs to
+`300eaf6d` in [case history](../../compat/nonconformance-history-v1.37.3.csv).
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Server (`litek8s`, `300eaf6d`) | `f1e2eb11f87c79c7936c58fe532fd84c7ee96bd8e681067fb6c524d5f5cf5fbc` |
+| Shim (`litek8s-shim`, `300eaf6d`) | `8aa9da13c107ef8e30a1ebe28c642b57a2664994abff4eac52e3a41f3cf58b97` |
+| Evidence archive (`target/spec13a/b18-300eaf6d/b18-evidence-300eaf6d.tar.gz`; Fedora `/var/tmp/lk-b18.E2AQz3/b18-evidence-300eaf6d.tar.gz`) | `c5ac4558ae7593acc1b2f67648609e177fa0f5eb7a6bf60eb9d38426ba6cdb17` |
+
 ### CSI expansion without a resizer
 
 Case 1185 has 44 archived CI passes. Both [v1.33.13](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/storage/csimock/csi_volume_expansion.go#L112-L161)
@@ -5289,22 +5319,22 @@ SHA-256 `4ac99e577095b26792a90ca38c764b0d8516078d3e0eef925ee0bb01525d4376`.
 
 ### Checkpoint
 
-**1,342 litek8s candidates, 1,201 active reviews, 178 exclusions awaiting confirmation and 23 unverified B18 cases.**
-Of 594 campaign passes, 113 overlap the 861 credited
+**1,365 litek8s candidates, 1,201 active reviews, 178 exclusions awaiting confirmation and 0 open cases.**
+Of 617 campaign passes, 113 overlap the 861 credited
 [historical passes](../../compat/NONCONFORMANCE.md). Of the original
-1,777 cases, 375 have new passes and 1,379 have scope decisions.
+1,777 cases, 398 have new passes and 1,379 have scope decisions.
 These figures span revisions. No full sweep ran.
 
 | Route | With a pass | Without a pass | Total |
 | --- | ---: | ---: | ---: |
-| Bundled | 1,040 | 148 | 1,188 |
+| Bundled | 1,063 | 125 | 1,188 |
 | Extended | 302 | 54 | 356 |
-| Planned subtotal | 1,342 | 202 | 1,544 |
+| Planned subtotal | 1,365 | 179 | 1,544 |
 | Review | 0 | 1,200 | 1,200 |
 
 Of 1,219 reopened cases, ten passed with the external proxy and eight
-with the CSI helper. Of 31 P0 failures, 24 remain under review. The
-23 B18 cases remain outside both queues.
+with the CSI helper. Of 31 P0 failures, 24 remain under review. All 23
+previously open B18 cases now have verified bundled passes on `300eaf6d`.
 
 **Next batch.** Check 1184 with the resizer and no node expansion.
 Require the PV and PVC to reach 6Gi with the same Pod UID. Revisit
