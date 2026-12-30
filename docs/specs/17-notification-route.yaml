@@ -1,0 +1,56 @@
+# Spec 17g proposal. Synthetic references for an offline trial.
+# Shared behavior. No channels, recipients or credentials in this definition.
+version: v1alpha1
+route:
+  id: critical-on-call
+  revision: 1
+  template: minimal-alert
+  acknowledge: authenticated-responder
+  stages:
+    - {id: initial, afterSeconds: 0}
+    - {id: reminder, afterSeconds: 120}
+    - {id: urgent, afterSeconds: 300}
+    - {id: backup, afterSeconds: 600}
+  onAllChannelsFailed: advance
+  ackDeadlineSeconds: 900
+  onExhausted: operator
+
+# Each binding is installed and versioned independently.
+# Keys select channels. Values reference verified contacts in this component's scope.
+bindings:
+  - component: node-health
+    revision: 1
+    publisher: cluster-west
+    scope: cluster/west
+    match: {kind: cluster.alert, severity: critical}
+    routeRef: critical-on-call
+    destinations:
+      initial: {email: infra/duty-inbox}
+      reminder: {sms: infra/duty-mobile}
+      urgent: {voice: infra/duty-phone}
+      backup: {voice: infra/backup-phone}
+      operator: {email: infra/escalation-inbox}
+  - component: runner-health
+    revision: 1
+    publisher: actors-shop-8
+    scope: tenant/shop-8
+    match: {kind: actors.alert, severity: critical}
+    routeRef: critical-on-call
+    destinations:
+      initial: {slack: operations/runner-channel}
+      reminder: {email: operations/duty-inbox}
+      urgent: {sms: operations/duty-mobile}
+      backup: {email: operations/backup-inbox}
+      operator: {webhook: operations/independent-pager}
+  - component: transfer-oversight
+    revision: 1
+    publisher: oversight-shop-8
+    scope: tenant/shop-8
+    match: {kind: oversight.incident, severity: critical}
+    routeRef: critical-on-call
+    destinations:
+      initial: {email: security/duty-inbox, slack: security/private-channel}
+      reminder: {sms: security/duty-mobile}
+      urgent: {voice: security/duty-phone}
+      backup: {voice: security/backup-phone, email: security/backup-inbox}
+      operator: {webhook: security/independent-pager}

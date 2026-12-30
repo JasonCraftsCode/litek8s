@@ -87,6 +87,12 @@ Bind each protected object version to the minimum policy revision it requires. I
 
 **Cumulative consequence.** For R-17, allow at most three units across operations, including children and uncertain outcomes. Use the same limit key per tenant, order and item across sessions and protocols. The application also checks the limit on every write path. Show the reviewer the original goal, cumulative effect, sources, actual recipient, maximum charge, reversibility and changes since last review. Require fresh phishing-resistant authentication for sensitive approvals. Allow correction without approval. A changed purpose invalidates the old proposal. Reconciliation stays available.
 
+### Oversight and alerts
+
+Assign [oversight](17f-actor-oversight.md) to a person, a rules service in an ordinary container or an AI agent. Scope observation, reporting, intervention, recovery and request review independently. Start with detection and alerting. A verified response rule may pause one attempt. A quiet history never grants permission.
+
+Reuse [notification routes](17g-notification-routes.md) across cluster monitoring, actor health and oversight. Each component selects its own channels, email addresses, phone numbers, Slack destinations and backups. Sharing a schedule grants no access to the underlying events.
+
 ## Interfaces and consistency
 
 The following names define the proposed `v1alpha1` contract. Authenticate every request. Derive tenant and identity from verified context. Use a client idempotency key scoped to tenant, actor and method for creates, and an expected revision for changes. Identical retries return the existing result after access checks. Reusing a key with different content or writing a stale revision returns a conflict.

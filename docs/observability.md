@@ -134,6 +134,8 @@ Flags of `litek8s apiserver`:
 | `--no-builtin-alerts` | | only your own rules |
 | `--prometheus-listen` | | unauthenticated HTTP API on loopback only |
 
+The proposed [recording and retention policy](specs/17j-telemetry-retention.md) adds per-trigger log limits, metric disk budgets and cleanup under pressure for litek8s and litek8s-actors. The flags above describe current behavior.
+
 ### Querying: the PromQL subset
 
 Supported:
@@ -352,6 +354,11 @@ spec:
   webhook: {url: "http://alert-handler.ops.svc:8080/alerts"}   # Alertmanager's webhook JSON (version 4)
   repeatInterval: 1h
 ```
+
+The proposed [shared notification routes](specs/17g-notification-routes.md)
+use this webhook to share escalation schedules with actor monitoring.
+Each component selects its own channels and contacts. The proposal leaves
+existing receivers independent of the actor service.
 
 ### Silences and acks
 
