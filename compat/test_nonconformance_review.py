@@ -7,6 +7,14 @@ import nonconformance_review as review
 
 
 class RegressionReview(unittest.TestCase):
+    def test_direct_port_forward_fixture_limits_the_read_assertion(self):
+        rows = review.review()
+        direct = [row for row in rows if row["spec"].endswith("should support forwarding over websockets")]
+        self.assertEqual([row["id"] for row in direct], [227, 231])
+        for row in direct:
+            self.assertIn("v4.channel.k8s.io", row["requirement"])
+            self.assertIn("port_forward_websocket_drains_all_chunks_before_close", row["requirement"])
+
     def test_plan_separates_retests_from_open_cases_within_a_fixture(self):
         rows = [dict(id=i, state=state, profile="dra")
                 for i, state in enumerate(("candidate", "open", "capability", "candidate"))]
