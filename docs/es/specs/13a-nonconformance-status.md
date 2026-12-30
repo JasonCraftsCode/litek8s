@@ -4941,7 +4941,7 @@ El SHA-256 del proceso auxiliar independiente fue
 | PGO cedd528a | `/var/tmp/lk13a-cedd528a.RDvrMJeQ/CONTENTS.sha256` | `3691478d03d3a962d3bc90f7d7d6baa08eaba4cbc09314692365d37d7f8af702` |
 | 1100 ffb02fee | `/var/tmp/lk-1100.FLGu8ONQ/CONTENTS.sha256` | `25bd8b67ac1a7aeb1ec55a6fc9c1179a4da413d2f83d5d1f2dbbd5b88e844c38` |
 
-### Punto de control
+### Vigésimo séptimo punto de control
 
 **1.313 candidatos distintos de litek8s, 1.397 exclusiones y 34 casos abiertos.**
 De los 565 éxitos de la campaña, 113 coinciden con los 861
@@ -4956,4 +4956,119 @@ Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 | Subtotal planificado | 1.313 | 231 | 1.544 |
 | Revisión | 0 | 1.200 | 1.200 |
 
-La **siguiente ejecución** comprueba la actualización con Cluster y DNS a escala.
+## 2026-12-30 · Comprobación de entornos
+
+Estos diagnósticos de v1.37.3 usaron máquinas aisladas en Fedora,
+un proceso y la semilla 137003. Los pares de salidas corresponden
+al ejecutor y al verificador en vivo.
+
+### Límite de volúmenes de hostpath
+
+El caso 1346 pasó en `79e60181` con salidas 0 / 0. El controlador
+y CSINode anunciaron diez plazas. Se enlazaron las 11 solicitudes,
+se montaron diez sistemas de archivos a la vez y el undécimo Pod
+quedó Pending con un evento de límite de volúmenes. Se descartó
+así una demora de aprovisionamiento. La prueba eliminó ese Pod
+antes de que se liberara una plaza, por lo que no verificó su
+reprogramación. El inventario de la API volvió al estado inicial.
+Un socket inactivo permaneció hasta la destrucción del disco.
+
+### Un Pod con las dos interfaces de dispositivos
+
+El caso 1028 pasó en 47,51 segundos en `5ae348ce` con containerd,
+el [complemento de ejemplo](#archivos-del-complemento-de-dispositivos-de-ejemplo)
+y salidas 0 / 0. El mismo Pod en Running usó la asignación del
+complemento y una solicitud externa de DRA preparada. En 41 muestras
+el complemento, la máquina y el consumidor vieron el mismo dispositivo
+e inodo de `/tmp/Dev-1`. Se verificaron CDI, la reserva y unprepare.
+El campo `extendedResourceClaimStatus` permaneció ausente.
+
+Se eliminaron el vínculo y la política en ese orden. No quedaron sockets
+activos, asignaciones, archivos CDI ni recursos DRA. El archivo vacío,
+los registros históricos de sockets y la capacidad de dos con cero
+asignables persistieron hasta la destrucción de la máquina. Ejecutar
+1028 por separado en E64.
+
+### Metadatos de solicitudes de plantilla en crun
+
+Los casos 1056 y 1059 fallaron en `4e9e9efb` porque el controlador
+usó el nombre generado de la solicitud para los metadatos. El Pod no
+encontró la ruta de la plantilla. `cedd528a` fija el nombre local al
+crear la solicitud incluso si la plantilla tenía un valor obsoleto.
+Dos pruebas de regresión fallaron antes de la corrección y las 48
+pruebas específicas pasaron después. Conviene publicar el cambio para
+estabilizar las rutas. El riesgo es bajo y se limita a solicitudes
+nuevas de plantilla. Las existentes conservan sus anotaciones.
+
+Ambos casos pasaron en `cedd528a` con salidas 0 / 0. El caso 1056
+ofrecía v1beta1 y v1alpha1, y 1059 solo v1beta1. Ambas solicitudes
+tenían el Pod propietario correcto y `resource.kubernetes.io/pod-claim-name`
+con valor `my-inline-claim`. El archivo de solo lectura bajo
+`resourceclaimtemplates/my-inline-claim/my-request` coincidía en
+controlador, inodo, resumen y generación 1 de v1beta1. Se completaron
+unprepare y la limpieza. No se repitieron los cinco controles que ya
+habían pasado.
+
+### Entrada estándar y reinicios con kubectl
+
+Los casos 253, 254, 266 y 267 pasaron en `79e60181` con salidas 0 / 0.
+Ambos casos OnFailure entregaron “abcd1234” con `stdinOnce=true`,
+terminaron con código 42 y se reiniciaron. El tiempo de espera de la
+CLI venció como se esperaba tras 120,28 y 120,43 segundos respectivamente.
+El caso 254 también verificó la eliminación con `--rm`. El inicio
+tardío de la traza dejó sin confirmar el transporte de ese caso.
+
+Tras `afbc1b5a`, los casos 266 y 267 verificaron la entrada estándar,
+EOF, los registros y la entrada abierta tras desconectarse. Las seis
+conexiones en línea usaron WebSocket v5. No se observó el uso alternativo
+de SPDY. El inventario final coincidió con el inicial.
+
+### Repetición de CBOR
+
+El caso 12 completó tres éxitos con la misma capacidad en `a0437e15`.
+En los dos intentos restantes el Deployment estuvo listo en 23,704 y
+23,568 segundos. Ambos usaron sample-apiserver:1.29.2 y etcd 3.7.0-0
+sin reinicios. Cada uno registró dos respuestas HTTP 415 y dos HTTP 201
+entre los clientes generado y dinámico, salidas 0 / 0 y la recuperación
+completa del inventario de la API. No volvió a agotarse el tiempo de
+despliegue. Las repeticiones no suman candidatos. Se dejaron fuera los
+casos 47 y 49.
+
+### Evidencia privada
+
+Se verificaron los árboles de Git por contenido al aplicar los parches en Fedora.
+La compilación de producción para Linux musl usó Rust 1.100.1 y PGO.
+El SHA-256 del proceso auxiliar independiente fue
+`e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4`.
+
+| Revisión | Árbol | SHA-256 del servidor |
+| --- | --- | --- |
+| `5ae348ce` | `a4884f40eae9284a08d6a03a9df1750784cf2571` | `6195784f22e04a9a73f2721b9bf5fdde7c9f56122dc9e89e4b50e803f6afb599` |
+| `79e60181` | `b676d62796ac671d3f2da169e0b3e7dbe5fe18e5` | `b91e59cd2fd92a957a3d4524a04ce159b977a5e4c7bf4e9a4e48578e933ac62a` |
+| `a0437e15` | `c422277bb7ba118644b7e469ab2e7ebf0c67ba32` | `f3d0d97251a8f8b29ffebe213bce9d4139d8a24dd38b0faf4c756c10a8441c59` |
+| `cedd528a` | `9b22f1a1b9773a8d68cb9503ed548a96ed661525` | `c4ec205194047cc4ea60ca6e26ff21f1f578dc947ad953b8bdb04de3a394422c` |
+
+| Ejecución | Manifiesto en Fedora | SHA-256 |
+| --- | --- | --- |
+| 1028 5ae348ce | `/var/tmp/lkdracoexist.JhorLVD9/CONTENTS.sha256` | `c052151c98dbdbc359f310e02baefd9672ca784890e826724781873131804734` |
+| 253,254,266,267 79e60181 | `/var/tmp/lk-cli253.UucmjczM/CONTENTS.sha256` | `7d43e65b1d17d5feaed3f27259b0bb03d59f61e180668e5ac3ddd2cdce01c414` |
+| 1346 79e60181 | `/var/tmp/lk-1346.gg5ZG4YE/CONTENTS.sha256` | `34bdf852c84e3742f2009b7836b8735b1ba08269dd8a89d8f05ae5f346367a47` |
+| 12 a0437e15 | `/var/tmp/b36.jHlcQkVJ/CONTENTS.sha256` | `5f65cb87e91da7efcfc62fc9285138a3a336f78f9ba4d1f40d2f56d201072ddc` |
+| 1056,1059 cedd528a | `/var/tmp/lkdratpl.rIHs1iAl/CONTENTS.sha256` | `dd9f8efaded0c00561fc7b28708dfebc50637bbaaf5c781839fb7af7d41cd962` |
+
+### Punto de control
+
+**1.321 candidatos distintos de litek8s, 1.397 exclusiones y 26 casos abiertos.**
+De los 573 éxitos de la campaña, 113 coinciden con los 861
+[éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
+casos iniciales, 354 tienen éxitos nuevos y 1.397 una decisión de alcance.
+Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
+
+| Ruta | Con éxito | Sin éxito | Total |
+| --- | ---: | ---: | ---: |
+| Integrada | 1.037 | 161 | 1.198 |
+| Ampliada | 284 | 62 | 346 |
+| Subtotal planificado | 1.321 | 223 | 1.544 |
+| Revisión | 0 | 1.200 | 1.200 |
+
+La **siguiente ejecución** comprueba la afinidad Local, la actualización con Cluster y DNS a escala.

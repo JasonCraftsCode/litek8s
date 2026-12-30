@@ -4630,7 +4630,7 @@ release builds used Rust 1.100.1 and PGO. The separate shim SHA-256 was
 | PGO cedd528a | `/var/tmp/lk13a-cedd528a.RDvrMJeQ/CONTENTS.sha256` | `3691478d03d3a962d3bc90f7d7d6baa08eaba4cbc09314692365d37d7f8af702` |
 | 1100 ffb02fee | `/var/tmp/lk-1100.FLGu8ONQ/CONTENTS.sha256` | `25bd8b67ac1a7aeb1ec55a6fc9c1179a4da413d2f83d5d1f2dbbd5b88e844c38` |
 
-### Checkpoint
+### Twenty-seventh checkpoint
 
 **1,313 distinct litek8s candidates, 1,397 exclusions and 34 open cases.**
 Of 565 campaign passes, 113 overlap the 861 credited
@@ -4645,4 +4645,110 @@ These figures span revisions. No full sweep ran.
 | Planned subtotal | 1,313 | 231 | 1,544 |
 | Review | 0 | 1,200 | 1,200 |
 
-**Next run** checks the Cluster rollout and DNS at scale.
+## 2026-12-30 · Fixture checks
+
+These v1.37.3 diagnostics used isolated Fedora guests, one worker
+and seed 137003. Exit pairs refer to the driver and live checker.
+
+### Hostpath volume limit
+
+Case 1346 passed on `79e60181` with exits 0 / 0. The driver and
+CSINode both reported ten slots. All 11 claims bound, ten filesystems
+were mounted at once and the eleventh Pod remained Pending with a
+volume limit event. This rules out a provisioning delay as the cause.
+The test deleted that Pod before a slot opened, so it did not verify
+rescheduling. The API inventory returned to baseline. One inactive
+socket remained until the guest disk was destroyed.
+
+### One Pod using both device interfaces
+
+Case 1028 passed in 47.51 seconds on `5ae348ce` with containerd,
+the [sample device fixture](#sample-device-files) and exits 0 / 0.
+The same Running Pod used the Device Plugin allocation and a prepared
+external DRA claim. The plugin, guest and consumer saw the same
+`/tmp/Dev-1` device and inode in 41 samples. CDI, reservation and
+unprepare were verified. `extendedResourceClaimStatus` stayed absent.
+
+The binding and policy cleared in that order. No active sockets,
+allocations, CDI files or DRA resources remained. The empty device
+file, historical socket records and capacity two with zero allocatable
+remained until guest destruction. Run 1028 separately in E64.
+
+### Inline claim metadata on crun
+
+Cases 1056 and 1059 failed on `4e9e9efb` because the driver placed
+metadata under a generated claim name. The Pod could not find its
+template path. `cedd528a` sets the local claim name on creation even
+if the template had a stale value. Two regression tests failed before
+the fix and all 48 focused tests passed afterward. Ship for stable
+device metadata paths. Risk is low and limited to new template
+claims. Existing claims retain their original annotations.
+
+Both cases passed on `cedd528a` with exits 0 / 0. Case 1056 offered
+v1beta1 and v1alpha1 and 1059 offered only v1beta1. Both claims had
+the correct Pod owner and `resource.kubernetes.io/pod-claim-name`
+set to `my-inline-claim`. The read-only file under
+`resourceclaimtemplates/my-inline-claim/my-request` matched the
+driver, inode, digest and v1beta1 generation 1. Unprepare and cleanup
+completed. The five passing controls were left out.
+
+### Kubectl stdin and restart checks
+
+Cases 253, 254, 266 and 267 passed on `79e60181` with exits 0 / 0.
+Both OnFailure cases delivered “abcd1234” with `stdinOnce=true`,
+exited 42 and restarted. The expected CLI timeout came after 120.28
+and 120.43 seconds respectively. Case 254 also verified deletion
+with `--rm`. Its transport was unconfirmed due to late tracing.
+
+Cases 266 and 267 verified stdin, EOF, logs and keeping stdin open
+after detach following `afbc1b5a`. All six inline attaches used
+WebSocket v5. No SPDY fallback was observed. The final inventory
+matched the baseline.
+
+### CBOR repeat check
+
+Case 12 completed three passes at identical capacity on `a0437e15`.
+The remaining two attempts reached Deployment readiness in 23.704
+and 23.568 seconds. Both used sample-apiserver:1.29.2 and etcd 3.7.0-0
+without restarts. Each recorded two HTTP 415 and two HTTP 201 responses
+across the generated and dynamic clients, exits 0 / 0 and full API
+inventory recovery. The historical deployment timeout did not recur.
+Neither repeat adds a candidate. Cases 47 and 49 were left out.
+
+### Private evidence
+
+The Fedora builds verified the patched Git trees by content. Linux musl
+release builds used Rust 1.100.1 and PGO. The separate shim SHA-256 was
+`e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4`.
+
+| Revision | Tree | Server SHA-256 |
+| --- | --- | --- |
+| `5ae348ce` | `a4884f40eae9284a08d6a03a9df1750784cf2571` | `6195784f22e04a9a73f2721b9bf5fdde7c9f56122dc9e89e4b50e803f6afb599` |
+| `79e60181` | `b676d62796ac671d3f2da169e0b3e7dbe5fe18e5` | `b91e59cd2fd92a957a3d4524a04ce159b977a5e4c7bf4e9a4e48578e933ac62a` |
+| `a0437e15` | `c422277bb7ba118644b7e469ab2e7ebf0c67ba32` | `f3d0d97251a8f8b29ffebe213bce9d4139d8a24dd38b0faf4c756c10a8441c59` |
+| `cedd528a` | `9b22f1a1b9773a8d68cb9503ed548a96ed661525` | `c4ec205194047cc4ea60ca6e26ff21f1f578dc947ad953b8bdb04de3a394422c` |
+
+| Run | Fedora manifest | SHA-256 |
+| --- | --- | --- |
+| 1028 5ae348ce | `/var/tmp/lkdracoexist.JhorLVD9/CONTENTS.sha256` | `c052151c98dbdbc359f310e02baefd9672ca784890e826724781873131804734` |
+| 253,254,266,267 79e60181 | `/var/tmp/lk-cli253.UucmjczM/CONTENTS.sha256` | `7d43e65b1d17d5feaed3f27259b0bb03d59f61e180668e5ac3ddd2cdce01c414` |
+| 1346 79e60181 | `/var/tmp/lk-1346.gg5ZG4YE/CONTENTS.sha256` | `34bdf852c84e3742f2009b7836b8735b1ba08269dd8a89d8f05ae5f346367a47` |
+| 12 a0437e15 | `/var/tmp/b36.jHlcQkVJ/CONTENTS.sha256` | `5f65cb87e91da7efcfc62fc9285138a3a336f78f9ba4d1f40d2f56d201072ddc` |
+| 1056,1059 cedd528a | `/var/tmp/lkdratpl.rIHs1iAl/CONTENTS.sha256` | `dd9f8efaded0c00561fc7b28708dfebc50637bbaaf5c781839fb7af7d41cd962` |
+
+### Checkpoint
+
+**1,321 distinct litek8s candidates, 1,397 exclusions and 26 open cases.**
+Of 573 campaign passes, 113 overlap the 861 credited
+[historical passes](../../compat/NONCONFORMANCE.md). Of the original
+1,777 cases, 354 have new passes and 1,397 have scope decisions.
+These figures span revisions. No full sweep ran.
+
+| Route | With a pass | Without a pass | Total |
+| --- | ---: | ---: | ---: |
+| Bundled | 1,037 | 161 | 1,198 |
+| Extended | 284 | 62 | 346 |
+| Planned subtotal | 1,321 | 223 | 1,544 |
+| Review | 0 | 1,200 | 1,200 |
+
+**Next run** checks Local affinity, the Cluster rollout and DNS at scale.
