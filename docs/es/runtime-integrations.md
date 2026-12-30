@@ -226,6 +226,50 @@ Los contenedores con privilegios pueden eludir el aislamiento MCS. Un nivel
 puede seleccionar la etiqueta del volumen aunque containerd ejecute el proceso
 con `spc_t:s0`. Se rechaza la petición de un dominio confinado con privilegios.
 
+### Registro de sistemas de archivos dedicados
+
+En un nodo Linux con SELinux en modo obligatorio y crun o containerd, dedica
+cada sistema de archivos a un PV y un solo nodo. Restringe la programación a
+ese nodo. Mantén el directorio del nodo reservado al agente. Como root, crea
+el registro correspondiente en `--node-dir` con modo 0700. Instala de forma
+atómica un archivo normal `<metadata.uid del PV>.json` de root con modo 0600.
+Nunca permitas que un Pod escriba en el registro. La autorización solo cubre
+el origen exacto. Elimínala tras detener al consumidor y desmontar el volumen.
+Borrar el registro no revoca un montaje activo.
+
+* Para un PV local estático usa un dispositivo ext4 dedicado directamente en
+  `/dev`, sin opciones de montaje y sin `local.fsType`. En `local-devices`
+  registra la ruta directa y el UUID del sistema de archivos obtenido con
+  `blkid`, por ejemplo
+  `{"path":"/dev/vdc","uuid":"11223344-5566-7788-99aa-bbccddeeff00"}`.
+  El agente nunca formatea el disco. Rechaza un dispositivo ocupado o un
+  UUID distinto.
+* Para iSCSI con sesión ya iniciada usa un portal IPv4, un LUN,
+  `ReadWriteOncePod`, `Retain` y un sistema de archivos compatible con
+  ext4. Instala `iscsi-initiator-utils` en Fedora. El administrador gestiona
+  la autenticación y el inicio y cierre de la sesión. Añade el campo
+  `"iscsi":{"targetPortal":"10.0.0.2:3260","iqn":"iqn.2026-01.example:disk","lun":0}`
+  al registro del dispositivo. Incluye `"readOnly":true` dentro de ese campo
+  si figura en el PV. El agente verifica la sesión activa del kernel.
+  No gestiona el descubrimiento, el inicio de sesión automático, secretos
+  CHAP ni rutas múltiples.
+* Ambos tipos de dispositivos usan un contexto SELinux de montaje verificado,
+  `nodev` y `nosuid`. Requieren una única etiqueta de archivo compatible.
+  Estos dispositivos no admiten la política recursiva. El agente inicializa
+  `fsGroup` una vez en montajes de escritura y conserva un registro de
+  recuperación fuera del sistema de archivos.
+* Para una exportación NFS instala `nfs-utils` en Fedora. En `nfs-exports`
+  usa `{"server":"10.0.0.2","path":"/exports/data","version":"4.0"}`.
+  Añade `"readOnly":true` si figura en el PV. Usa una exportación dedicada
+  `ReadWriteOncePod` con reserva previa por UID y solo `vers=3` o `vers=4.0`.
+  El agente admite la anotación antigua de opciones de montaje. Requiere TCP,
+  `nodev` y `nosuid`. Como en Kubernetes, NFS conserva la propiedad definida
+  en el servidor y la etiqueta NFS del nodo. MCS no aísla datos compartidos
+  por NFS. Usa una red privada de confianza, direcciones estables, controles
+  de acceso del servidor y una política que ya permita las operaciones NFS.
+  Mantén el servidor disponible hasta desmontar el volumen. El aprovisionador
+  externo conserva la responsabilidad de recuperarlo.
+
 ## containerd
 
 Utilice una instancia dedicada de containerd 2.x con CRI v1, un socket Unix local, cgroup v2 y una red CNI configurada. La configuración de referencia utiliza containerd 2.1.6, runc 1.3.4 y plugins CNI 1.8.0. Ejecute el servidor de streaming HTTP de containerd en una dirección de bucle de retorno fija. La dirección de streaming predeterminada de litek8s es `127.0.0.1:10010`. Establezca la opción `--cri-stream-address` con la dirección que haya configurado en containerd si difiere. [Configuración de containerd CRI](https://github.com/containerd/containerd/blob/v2.1.6/docs/cri/config.md)

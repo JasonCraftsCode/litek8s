@@ -212,6 +212,47 @@ access across nodes. Privileged containers can bypass MCS isolation. A level may
 still select their volume label, and containerd may run them as `spc_t:s0`.
 Requests for a confined privileged domain fail.
 
+### Register dedicated filesystems
+
+On an enforcing Linux worker with crun or containerd, dedicate each filesystem
+to one PV and one worker. Pin placement to that worker. Keep the node directory
+private to the agent. Create the appropriate registry below `--node-dir` as
+root with mode 0700. Atomically install a regular root-owned file named
+`<PV metadata.uid>.json` with mode 0600. Never grant write access to a Pod.
+The registration authorizes access only to the exact source. Remove it after
+the consumer has stopped and the worker has unmounted the volume. Deleting
+a record does not revoke a running mount.
+
+* For a static local filesystem PV, use an existing dedicated ext4 device
+  directly under `/dev`, no mount options and an omitted `local.fsType`.
+  In `local-devices`, record the direct path and filesystem UUID from
+  `blkid`, for example
+  `{"path":"/dev/vdc","uuid":"11223344-5566-7788-99aa-bbccddeeff00"}`.
+  The agent never formats a disk. It rejects a busy device or UUID mismatch.
+* For a pre-attached iSCSI filesystem, use a single IPv4 portal, one LUN,
+  `ReadWriteOncePod`, `Retain` and an ext4-compatible filesystem. Install
+  `iscsi-initiator-utils` on Fedora. The administrator owns authentication,
+  login and logout. Add the field
+  `"iscsi":{"targetPortal":"10.0.0.2:3260","iqn":"iqn.2026-01.example:disk","lun":0}`
+  to the device record. Include `"readOnly":true` inside that field if set
+  on the PV. The worker checks the active kernel session. No discovery,
+  automatic login, CHAP secret handling or multipath management is provided.
+* Both device types use a verified SELinux mount context, `nodev` and
+  `nosuid`. They require a single compatible file label. Recursive policy
+  is unsupported on these devices. The agent applies writable `fsGroup`
+  initialization once and retains a recovery record outside the filesystem.
+* For an NFS export, install `nfs-utils` on Fedora. In `nfs-exports` use
+  `{"server":"10.0.0.2","path":"/exports/data","version":"4.0"}`. Add
+  `"readOnly":true` if set on the PV. Use a dedicated, UID-prebound
+  `ReadWriteOncePod` export with exactly `vers=3` or `vers=4.0`. The worker
+  accepts the corresponding legacy mount-options annotation. It requires
+  TCP, `nodev` and `nosuid`. As in Kubernetes, NFS retains the server's
+  ownership and the node's NFS label. MCS does not isolate data shared
+  through NFS. Use a trusted private network, stable addresses, server
+  access controls and a policy that already permits the required NFS I/O.
+  Keep the server available until unmount. The external provisioner retains
+  responsibility for reclaim.
+
 ## Containerd
 
 Use a dedicated containerd 2.x instance with CRI v1, a local Unix socket, cgroup v2 and a configured CNI network. The reference configuration uses containerd 2.1.6, runc 1.3.4 and CNI plugins 1.8.0. Run the containerd HTTP streaming server on a fixed loopback address. The default litek8s streaming address is `127.0.0.1:10010`. Set `--cri-stream-address` to the address you configured on containerd if it differs. [Containerd CRI configuration](https://github.com/containerd/containerd/blob/v2.1.6/docs/cri/config.md)
