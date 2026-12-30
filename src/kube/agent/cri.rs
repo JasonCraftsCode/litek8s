@@ -106,7 +106,29 @@ impl KnownContainer {
     }
 }
 
+fn selinux_options(labels: &super::selinux::Labels) -> api::SeLinuxOption {
+    // Keep the MLS range (including its colon and commas) intact.
+    let mut parts = labels.process.splitn(4, ':');
+    api::SeLinuxOption {
+        user: parts.next().unwrap_or_default().into(),
+        role: parts.next().unwrap_or_default().into(),
+        r#type: parts.next().unwrap_or_default().into(),
+        level: parts.next().unwrap_or_default().into(),
+    }
+}
+
+fn require_selinux(info: &HashMap<String, String>) -> Result<()> {
+    let config: Value = serde_json::from_str(info.get("config").context("containerd did not report its SELinux configuration")?)?;
+    ensure!(config["enableSelinux"] == true, "containerd requires enable_selinux=true on this node");
+    Ok(())
+}
+
 impl CriPods {
+    async fn check_selinux(&self) -> Result<()> {
+        let status: api::StatusResponse = self.runtime("Status", api::StatusRequest { verbose: true }, RPC_TIMEOUT).await?;
+        require_selinux(&status.info)
+    }
+
     pub async fn new(
         endpoint: PathBuf,
         stream_address: std::net::SocketAddr,
@@ -737,6 +759,7 @@ impl PodRuntime for CriPods {
             untrusted != Some(crate::kube::podsecurity::UNTRUSTED),
             "CRI cannot enforce litek8s' untrusted namespace seccomp profile"
         );
+        super::selinux::validate(pod, true)?;
         let mut contexts = vec![pod.pointer("/spec/securityContext").unwrap_or(&Value::Null)];
         for field in ["containers", "initContainers", "ephemeralContainers"] {
             if let Some(containers) = pod["spec"][field].as_array() {
@@ -750,10 +773,6 @@ impl PodRuntime for CriPods {
             }
         }
         for security in contexts {
-            ensure!(
-                security.get("seLinuxOptions").is_none(),
-                "CRI SELinux options are unsupported"
-            );
             ensure!(
                 security
                     .get("procMount")
@@ -914,6 +933,9 @@ impl PodRuntime for CriPods {
     }
 
     async fn run_sandbox(&self, spec: &SandboxSpec) -> Result<SandboxInfo> {
+        if spec.selinux.is_some() {
+            self.check_selinux().await?;
+        }
         let labels = self.workload_labels(&spec.labels);
         let uid = labels
             .get(LABEL_POD_UID)
@@ -1003,6 +1025,7 @@ impl PodRuntime for CriPods {
             linux: Some(api::LinuxPodSandboxConfig {
                 cgroup_parent: self.inner.cgroup_parent.into(),
                 security_context: Some(api::LinuxSandboxSecurityContext {
+                    selinux_options: spec.selinux.as_ref().filter(|_| !spec.privileged).map(selinux_options),
                     namespace_options: Some(namespace_options(spec)),
                     privileged: spec.privileged,
                     ..Default::default()
@@ -1126,6 +1149,9 @@ impl PodRuntime for CriPods {
                 state: container_state(container.state),
             });
             return Ok(container.id);
+        }
+        if spec.selinux.is_some() {
+            self.check_selinux().await?;
         }
         let security = self.container_security(spec, &sandbox_config).await?;
         for device in &spec.block_devices {
@@ -1642,6 +1668,7 @@ impl CriPods {
             )
         };
         Ok(api::LinuxContainerSecurityContext {
+            selinux_options: spec.selinux.as_ref().map(selinux_options),
             capabilities: Some(api::Capability {
                 add_capabilities: spec.cap_add.clone(),
                 drop_capabilities: spec.cap_drop.clone(),
@@ -1803,6 +1830,20 @@ fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
         let _ = std::fs::remove_file(tmp);
     }
     Ok(result?)
+}
+
+#[test]
+fn cri_selinux_requires_explicit_runtime_support_and_preserves_categories() {
+    assert!(require_selinux(&HashMap::new()).is_err());
+    for config in ["{}", "invalid", r#"{"enableSelinux":false}"#] {
+        assert!(require_selinux(&HashMap::from([("config".into(), config.to_owned())])).is_err());
+    }
+    require_selinux(&HashMap::from([("config".into(), r#"{"enableSelinux":true}"#.into())])).unwrap();
+    let opts = selinux_options(&super::selinux::Labels {
+        process: "system_u:system_r:container_t:s0:c0,c1".into(),
+        file: "system_u:object_r:container_file_t:s0:c0,c1".into(),
+    });
+    assert_eq!([opts.user, opts.role, opts.r#type, opts.level], ["system_u", "system_r", "container_t", "s0:c0,c1"]);
 }
 
 #[cfg(test)]
