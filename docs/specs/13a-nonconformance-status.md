@@ -138,6 +138,35 @@ explicit claim reservation, preparation, CDI edits and unprepare.
 Delete the binding then the policy by exact name, check plugin
 withdrawal and allocation cleanup, then destroy the guests.
 
+### Embedded CSI mock with a disposable filesystem
+
+Cases 1123, 1124, 1212 and 1213 use the [embedded mock](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/base.go#L193-L209).
+Its [publish method](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/drivers/csi-test/mock/service/node.go#L200-L234)
+records a directory. The deployed mock overlay cannot propagate a mount
+that the embedded driver never made. Keep the litek8s mount check.
+
+Use the [hook fixture](../../compat/fixtures/spec13a-csi-hook-mount.yaml)
+only on fresh, isolated Linux guests. Build the [node helper](../../bench/csi-expansion-proxy/cmd/mock-mount/serve_linux.go)
+in `bench/csi-expansion-proxy` with
+`CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -mod=readonly ./cmd/mock-mount`.
+Check the selected cluster, an empty policy and plugin baseline and the
+absence of any real volumes. Create the policy and binding before the
+test. Check that only the embedded mock's socket changed to
+`/csi/upstream.sock`. On the selected guest, start one root helper per
+new socket with the unique driver name from its parent directory under
+`/var/lib/kubelet/plugins`. The original clients use `csi.sock`.
+
+The helper supports one staged, writable filesystem per driver. It
+forwards the original requests, including injected failures. After a
+successful publish it bind mounts a private guest directory and applies
+any delegated group. It detaches that mount before the mock removes the
+target. Check the device, inode and group in the consumer and guest,
+both group fields in the original RPCs or all three stage failures and
+the successful retry. Require Running, unpublish, unstage and no residual
+mounts or journal entries. Stop the helper after cleanup, remove the
+binding before the policy and destroy the guests. Never reuse backing
+data, claim persistence or count helper tests as upstream passes.
+
 ### Deployed mock CSI mounts
 
 Use the [mount overlay](../../compat/fixtures/spec13a-csi-mock-mounts.yaml)

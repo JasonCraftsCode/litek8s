@@ -149,6 +149,39 @@ unprepare. Elimine el vínculo y luego la
 política por nombre exacto. Compruebe la retirada del complemento y la
 liberación de los recursos antes de destruir las máquinas.
 
+### Simulador CSI integrado con un sistema de archivos desechable
+
+Los casos 1123, 1124, 1212 y 1213 usan el [simulador integrado](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/base.go#L193-L209).
+Su [método de publicación](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/drivers/csi-test/mock/service/node.go#L200-L234)
+registra un directorio. La política del simulador desplegado no puede
+propagar un montaje que el controlador integrado nunca creó. Conserve
+la comprobación del montaje de litek8s.
+
+Use la [política de prueba](../../../compat/fixtures/spec13a-csi-hook-mount.yaml)
+solo en invitados Linux nuevos y aislados. Compile el [programa auxiliar](../../../bench/csi-expansion-proxy/cmd/mock-mount/serve_linux.go)
+en `bench/csi-expansion-proxy` con
+`CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -mod=readonly ./cmd/mock-mount`.
+Compruebe el clúster seleccionado y la ausencia previa de las políticas,
+los complementos de prueba y los volúmenes reales. Cree la política y su
+vínculo antes de la prueba. Compruebe que solo el socket del simulador
+integrado cambió a `/csi/upstream.sock`. En el invitado seleccionado,
+inicie un auxiliar como root por cada socket nuevo. Pase el nombre único
+del controlador del directorio padre bajo `/var/lib/kubelet/plugins`.
+Los clientes originales usan `csi.sock`.
+
+El auxiliar admite un sistema de archivos preparado y escribible por
+controlador. Reenvía las solicitudes originales y conserva los fallos
+inyectados. Tras una publicación correcta, monta un directorio privado
+del invitado por enlace y aplica el grupo delegado si lo hay. Desmonta
+antes de que el simulador elimine el destino. Compruebe dispositivo,
+inodo y grupo en el consumidor y el invitado, ambos campos de grupo en
+las RPC originales o los tres fallos de preparación y el reintento
+exitoso. Exija Running, retirada de la publicación, fin de la preparación
+y ausencia de montajes o entradas residuales en el diario. Detenga el
+auxiliar tras la limpieza, elimine el vínculo antes de la política y
+destruya los invitados. No reutilice los datos ni atribuya persistencia
+o éxitos de Kubernetes a las pruebas del auxiliar.
+
 ### Montajes del simulador CSI desplegado
 
 Usar la [política de montaje](../../../compat/fixtures/spec13a-csi-mock-mounts.yaml)

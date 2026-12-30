@@ -15,6 +15,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
+	"litek8s.test/csi-expansion-proxy/internal/csirpc"
 )
 
 type node struct{ csi.UnimplementedNodeServer }
@@ -42,10 +43,10 @@ func TestForwardAndInterrupt(t *testing.T) {
 	backend := grpc.NewServer()
 	csi.RegisterNodeServer(backend, node{})
 	f := fixture{
-		backend: dial(t, backend, grpc.WithDefaultCallOptions(grpc.ForceCodec(rawProto{}))),
+		backend: dial(t, backend, grpc.WithDefaultCallOptions(grpc.ForceCodec(csirpc.RawProto{}))),
 		control: t.TempDir(),
 	}
-	proxy := grpc.NewServer(grpc.ForceServerCodec(rawProto{}), grpc.UnknownServiceHandler(f.serve))
+	proxy := grpc.NewServer(grpc.ForceServerCodec(csirpc.RawProto{}), grpc.UnknownServiceHandler(f.serve))
 	client := csi.NewNodeClient(dial(t, proxy))
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

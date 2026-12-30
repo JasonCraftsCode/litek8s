@@ -1,0 +1,42 @@
+# Disposable Linux guests only. Pair with bench/csi-expansion-proxy/cmd/mock-mount.
+# Leave the registrar, provisioner and embedded driver callbacks unchanged.
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicy
+metadata:
+  name: spec13a-csi-hook-mount
+spec:
+  failurePolicy: Fail
+  reinvocationPolicy: Never
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["apps"]
+      apiVersions: ["v1"]
+      operations: ["CREATE"]
+      resources: ["statefulsets"]
+  matchConditions:
+  - name: embedded-mock
+    expression: >-
+      object.metadata.name == "csi-mockplugin" &&
+      object.spec.template.spec.serviceAccountName == "csi-mock" &&
+      object.spec.template.spec.containers.exists(c,
+        c.name == "mock" && c.image == "registry.k8s.io/sig-storage/hostpathplugin:v1.17.1" &&
+        c.args.exists(a, a == "-proxy-endpoint=tcp://:9000"))
+  mutations:
+  - patchType: JSONPatch
+    jsonPatch:
+      expression: >-
+        [
+          JSONPatch{op:'test', path:'/spec/template/spec/containers/2/name', value:'mock'},
+          JSONPatch{op:'test', path:'/spec/template/spec/containers/2/args/2', value:'-endpoint=/csi/csi.sock'},
+          JSONPatch{op:'test', path:'/spec/template/spec/containers/2/env/0/name', value:'CSI_ENDPOINT'},
+          JSONPatch{op:'test', path:'/spec/template/spec/containers/2/env/0/value', value:'/csi/csi.sock'},
+          JSONPatch{op:'replace', path:'/spec/template/spec/containers/2/args/2', value:'-endpoint=/csi/upstream.sock'},
+          JSONPatch{op:'replace', path:'/spec/template/spec/containers/2/env/0/value', value:'/csi/upstream.sock'}
+        ]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicyBinding
+metadata:
+  name: spec13a-csi-hook-mount
+spec:
+  policyName: spec13a-csi-hook-mount

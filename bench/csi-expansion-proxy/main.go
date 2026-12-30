@@ -22,20 +22,10 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"litek8s.test/csi-expansion-proxy/internal/csirpc"
 )
 
 const expandMethod = "/csi.v1.Node/NodeExpandVolume"
-
-// CSI uses unary protobuf messages. Forward them unchanged, decoding only
-// the one RPC where the fixture acts on the backing filesystem.
-type rawProto struct{}
-
-func (rawProto) Name() string                      { return "proto" }
-func (rawProto) Marshal(value any) ([]byte, error) { return *value.(*[]byte), nil }
-func (rawProto) Unmarshal(data []byte, value any) error {
-	*value.(*[]byte) = append([]byte(nil), data...)
-	return nil
-}
 
 type fixture struct {
 	backend  *grpc.ClientConn
@@ -137,7 +127,7 @@ func main() {
 
 	conn, err := grpc.NewClient("unix://"+*backend,
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithDefaultCallOptions(grpc.ForceCodec(rawProto{})))
+		grpc.WithDefaultCallOptions(grpc.ForceCodec(csirpc.RawProto{})))
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -148,6 +138,6 @@ func main() {
 		log.Fatal(err)
 	}
 	defer listener.Close()
-	server := grpc.NewServer(grpc.ForceServerCodec(rawProto{}), grpc.UnknownServiceHandler(f.serve))
+	server := grpc.NewServer(grpc.ForceServerCodec(csirpc.RawProto{}), grpc.UnknownServiceHandler(f.serve))
 	log.Fatal(server.Serve(listener))
 }
