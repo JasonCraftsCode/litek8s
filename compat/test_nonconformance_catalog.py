@@ -90,6 +90,14 @@ class DeploymentTests(unittest.TestCase):
                 self.assertIn("ReadWriteOncePod", row["setup_note"])
                 self.assertIn("SELinux", row["setup_note"])
 
+    def test_component_checks_require_the_upstream_process_or_pod(self):
+        rows = self.query("--ids", "429,467,559")
+        for i, observed in ((429, "KUBE-IPTABLES-HINT"), (467, "kube-apiserver"), (559, "pidof kubelet")):
+            self.assertEqual(rows[i]["setup"], "fixture")
+            self.assertIn(observed, rows[i]["setup_note"])
+            self.assertEqual(rows[i]["assessed_outcome"], "skipped" if i == 467 else "failed")
+            self.assertEqual(rows[i]["bundled_pass"], "unproven")
+
     def test_restart_readback_and_csi_cleanup_require_different_workers(self):
         groups = ("2093,2130,2167,2204,2241,2317", "1552,1553,1554")
         rows = self.query("--ids", ",".join(groups) + ",2092,2564")

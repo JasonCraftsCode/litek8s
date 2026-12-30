@@ -213,7 +213,19 @@ def requirements(row):
                 "Verify reuse without reformatting and unmount after the last consumer.")
     if i in (99, 468):
         return "fixture", "kube-proxy", "Requires an independently managed proxy with the specified restart controls."
-    if i in (100, 294, 296, 467):
+    if i == 429:
+        return ("fixture", "kubelet and iptables kube-proxy",
+                "Use a disposable SSH worker. Verify recovery of Service routing and KUBE-IPTABLES-HINT. "
+                "The integrated proxy owns different chains.")
+    if i == 467:
+        return ("fixture", "Pod-managed API server",
+                "The test requires deletable kube-apiserver Pods. Restarting the integrated host process "
+                "checks Service recovery separately.")
+    if i == 559:
+        return ("fixture", "Standalone kubelet",
+                "Requires Linux mount propagation and a kubelet process. The final namespace checks "
+                "use pidof kubelet even when the Pod mount checks pass.")
+    if i in (100, 294, 296):
         return "fixture", "", "Requires a separately deployed upstream component. See the test prerequisite."
     return "bundled", "", "Built-in path. Check the outcome and any workload, host or feature prerequisites."
 
