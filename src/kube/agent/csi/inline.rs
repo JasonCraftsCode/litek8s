@@ -105,7 +105,7 @@ impl NodeVolumes {
         } else {
             subpath::finish_publish(&target, driver.filesystem_group(pod, inputs, source["readOnly"] == true)?, _operation).await?;
         }
-        self.record_publication(&target, driver_name);
+        self.record_publication(&target, driver_name, None);
         Ok(target)
     }
 }
@@ -209,6 +209,7 @@ mod tests {
                 Arc::new(Driver {
                     client: GrpcClient::unix(socket.clone()),
                     stage: true,
+                    stats: false,
                     expand: false,
                     single_node_modes: true,
                     volume_mount_group: true,

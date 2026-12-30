@@ -213,9 +213,13 @@ verified on its agent connection. Grant a scraper `get` on
 `nodes/metrics` for `/metrics/resource` and `/metrics`. The latter exposes
 the gauges `kubelet_node_name` and `kubelet_running_pods`, from the
 agent's node identity and active Pod sandboxes. It also reports the volume
-gauges above once per mounted claim. Inode counts cover the backing
-filesystem. Used bytes come from a directory walk capped at 200,000 entries
-and cached for one minute. Block capacity comes from the Linux device size
+gauges above once per mounted claim. For published CSI filesystems, the
+agent polls drivers advertising `GET_VOLUME_STATS` once a minute. Scrapes
+use the most recent successful response for up to two minutes. On an
+error or without a sample, the agent measures used bytes with a directory
+walk capped at 200,000 entries and cached for one minute. When the driver
+omits inode counts, they cover the backing filesystem. Block capacity
+comes from the Linux device size
 or, when unavailable, the bound PV capacity at publication. Use GET for a scrape.
 As in Kubernetes 1.37, the kubelet authorizer leaves the verb empty
 for HEAD, so a grant limited to `get` returns 403 for HEAD.

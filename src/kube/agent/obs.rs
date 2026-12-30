@@ -15,7 +15,7 @@ use super::runtime::{LogOptions, PodRuntime};
 use super::{Agent, Link, finish};
 use crate::obs::ObsSettings;
 use crate::obs::logs::{Compiled, Follower, LogLine, LogQuery, MAX_LINE_BYTES, MAX_RECORD_BYTES, Newest, Source, normalize_ts};
-use crate::obs::node::{ClaimRef, Collector, ContainerRef, PodRef, SeriesIds};
+use crate::obs::node::{Collector, ContainerRef, PodRef, SeriesIds};
 use crate::obs::tsdb::Labels;
 
 /// Every (re)connection's `Welcome` says whether to send metrics; the
@@ -146,7 +146,7 @@ async fn sample_loop<R: PodRuntime>(agent: Arc<Agent<R>>) {
             continue;
         }
         let pods = pods(&agent).await;
-        let claims: Vec<ClaimRef> = agent.claims.lock().unwrap().values().flatten().cloned().collect();
+        let claims = agent.metric_claims();
         let runtime = agent.clone();
         let Some(mut c) = collector.take() else { return };
         let Ok((c, samples)) = tokio::task::spawn_blocking(move || {

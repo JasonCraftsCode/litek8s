@@ -1051,6 +1051,14 @@ impl<R: PodRuntime> Agent<R> {
         }
     }
 
+    fn metric_claims(&self) -> Vec<crate::obs::node::ClaimRef> {
+        let mut claims: Vec<_> = self.claims.lock().unwrap().values().flatten().cloned().collect();
+        if let Some(csi) = &self.csi {
+            csi.add_usage(&mut claims);
+        }
+        claims
+    }
+
     pub(crate) fn track_claim(&self, uid: &str, claim: crate::obs::node::ClaimRef) {
         let mut claims = self.claims.lock().unwrap();
         let list = claims.entry(uid.to_string()).or_default();

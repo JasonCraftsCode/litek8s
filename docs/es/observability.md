@@ -223,9 +223,13 @@ y `/metrics`, concede al recolector el permiso `get` sobre `nodes/metrics`.
 La segunda ruta ofrece los indicadores `kubelet_node_name` y
 `kubelet_running_pods`, a partir de la identidad del nodo y los entornos
 activos de los Pods del agente. También ofrece los indicadores de volumen
-de la tabla una vez por cada PVC montado. Los recuentos de inodos abarcan
-el sistema de archivos subyacente. El cálculo de bytes usados recorre hasta
-200 000 entradas de directorio y se guarda en caché un minuto. La capacidad
+de la tabla una vez por cada PVC montado. Para sistemas de archivos CSI
+publicados, el agente consulta cada minuto a los controladores que anuncian
+`GET_VOLUME_STATS`. La última respuesta válida se usa durante dos minutos
+como máximo. Si hay un error o no hay muestra, el cálculo de bytes usados
+recorre hasta 200 000 entradas de directorio y se guarda en caché un minuto.
+Cuando el controlador omite los recuentos de inodos, se usan los del
+sistema de archivos subyacente. La capacidad
 de bloque procede del tamaño del dispositivo en Linux o, si no está
 disponible, de la capacidad del PV enlazado al publicar el volumen.
 Usa GET para recopilar métricas. Como en

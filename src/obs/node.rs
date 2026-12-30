@@ -47,6 +47,14 @@ pub struct ClaimRef {
     pub path: PathBuf,
     pub capacity: Option<u64>,
     pub block: bool,
+    pub(crate) usage: Option<Usage>,
+}
+
+/// Driver-reported [total, available, used] values by unit.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Usage {
+    pub bytes: [u64; 3],
+    pub inodes: Option<[u64; 3]>,
 }
 
 pub struct Collector {
@@ -121,27 +129,39 @@ impl VolumeStats {
                 }
                 continue;
             }
-            let Some(fs) = filesystem_stats(&c.path) else { continue };
+            let Some(Usage { bytes: [capacity, available, used], inodes }) =
+                c.usage.or_else(|| self.local_usage(c)) else { continue };
             seen.insert((&c.namespace, &c.claim));
-            let used = match self.volumes.get(&c.path) {
-                Some((at, used)) if at.elapsed() < VOLUME_EVERY => *used,
-                _ => {
-                    let used = dir_size(&c.path, 200_000);
-                    self.volumes.insert(c.path.clone(), (Instant::now(), used));
-                    used
-                }
-            };
-            let capacity = c.capacity.unwrap_or(fs.f_blocks as u64 * fs.f_frsize as u64);
-            let available = capacity.saturating_sub(used).min(fs.f_bavail as u64 * fs.f_frsize as u64);
             out.push((labels("kubelet_volume_stats_used_bytes"), used as f64));
             out.push((labels("kubelet_volume_stats_capacity_bytes"), capacity as f64));
             out.push((labels("kubelet_volume_stats_available_bytes"), available as f64));
-            out.push((labels("kubelet_volume_stats_inodes"), fs.f_files as f64));
-            out.push((labels("kubelet_volume_stats_inodes_free"), fs.f_ffree as f64));
-            out.push((labels("kubelet_volume_stats_inodes_used"), fs.f_files.saturating_sub(fs.f_ffree) as f64));
+            if let Some([total, free, used]) = inodes.or_else(|| filesystem_stats(&c.path).map(inode_usage)) {
+                out.push((labels("kubelet_volume_stats_inodes"), total as f64));
+                out.push((labels("kubelet_volume_stats_inodes_free"), free as f64));
+                out.push((labels("kubelet_volume_stats_inodes_used"), used as f64));
+            }
         }
         out
     }
+
+    fn local_usage(&mut self, c: &ClaimRef) -> Option<Usage> {
+        let fs = filesystem_stats(&c.path)?;
+        let used = match self.volumes.get(&c.path) {
+            Some((at, used)) if at.elapsed() < VOLUME_EVERY => *used,
+            _ => {
+                let used = dir_size(&c.path, 200_000);
+                self.volumes.insert(c.path.clone(), (Instant::now(), used));
+                used
+            }
+        };
+        let capacity = c.capacity.unwrap_or(fs.f_blocks as u64 * fs.f_frsize as u64);
+        let available = capacity.saturating_sub(used).min(fs.f_bavail as u64 * fs.f_frsize as u64);
+        Some(Usage { bytes: [capacity, available, used], inodes: Some(inode_usage(fs)) })
+    }
+}
+
+fn inode_usage(fs: libc::statvfs) -> [u64; 3] {
+    [fs.f_files as u64, fs.f_ffree as u64, fs.f_files.saturating_sub(fs.f_ffree) as u64]
 }
 
 impl Collector {

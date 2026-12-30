@@ -77,8 +77,15 @@ impl TestDriver {
                             let response = match method.as_str() {
                                 "GetPluginInfo" => wire::DriverInfo { name: "test.csi".into() }.encode_to_vec(),
                                 "NodeGetInfo" => wire::NodeInfo { id: "node".into(), ..Default::default() }.encode_to_vec(),
+                                "NodeGetVolumeStats" => {
+                                    tx.send((method, payload)).unwrap();
+                                    wire::StatsResponse { usage: vec![
+                                        wire::VolumeUsage { total: 400, available: 250, used: 140, unit: 1 },
+                                        wire::VolumeUsage { total: 20, available: 17, used: 3, unit: 2 },
+                                    ] }.encode_to_vec()
+                                }
                                 "NodeGetCapabilities" => {
-                                    let mut capabilities = vec![1]; // STAGE_UNSTAGE_VOLUME
+                                    let mut capabilities = vec![1, 2]; // STAGE_UNSTAGE_VOLUME, GET_VOLUME_STATS
                                     if mount_group {
                                         capabilities.push(6); // VOLUME_MOUNT_GROUP
                                     }
@@ -138,6 +145,7 @@ impl TestDriver {
                     topology: BTreeMap::new(),
                 },
                 stage,
+                stats: false,
                 expand: false,
                 single_node_modes: false,
                 volume_mount_group: false,
@@ -789,9 +797,51 @@ async fn csi_volume_manager_tracks_successful_publication_until_unpublish() -> R
         assert!(node.published.lock().unwrap().is_empty());
     }
     #[cfg(not(target_os = "linux"))]
-    assert_eq!(node.published.lock().unwrap().get(&result?).map(String::as_str), Some("test.csi"));
+    assert_eq!(node.published.lock().unwrap().get(&result?).map(|p| p.driver.as_str()), Some("test.csi"));
     assert_eq!(node.load()?.len(), 1);
     node.cleanup_pod("writer").await?;
     assert!(node.published.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn csi_volume_stats_uses_published_path_without_requesting_health() -> Result<()> {
+    use crate::obs::node::{ClaimRef, VolumeStats};
+    let mut driver = TestDriver::start()?;
+    let mut node = driver.open();
+    let target = node.kubelet.join("target");
+    node.record_publication(&target, "test.csi", Some("disk".into()));
+    node.record_publication(&node.kubelet.join("inline"), "test.csi", None);
+    node.collect_usage().await;
+    assert!(driver.calls.is_empty(), "driver has not advertised GET_VOLUME_STATS");
+
+    let plugin = node.connect_driver(&wire::PluginInfo {
+        kind: "CSIPlugin".into(), name: "test.csi".into(),
+        endpoint: path_str(&node.kubelet.join("plugins/driver.sock"))?.into(),
+        versions: vec!["1.0".into()],
+    }).await?;
+    node.drivers.get_mut().insert("test.csi".into(), Arc::new(plugin));
+    node.collect_usage().await;
+    let (method, payload) = driver.calls.try_recv()?;
+    assert_eq!(method, "NodeGetVolumeStats");
+    let request = wire::StatsRequest::decode(payload)?;
+    assert_eq!(request.id, "disk");
+    assert_eq!(Path::new(&request.path), target);
+    assert!(driver.calls.is_empty());
+
+    let claim = ClaimRef { namespace: "ns".into(), claim: "data".into(), path: target.clone(), ..Default::default() };
+    let mut claims = [claim.clone()];
+    node.add_usage(&mut claims);
+    let samples = VolumeStats::default().samples(&claims);
+    let value = |name: &str| samples.iter().find(|(labels, _)| labels.iter().any(|(k, v)| k == "__name__" && v == name)).map(|(_, v)| *v);
+    assert_eq!(value("kubelet_volume_stats_capacity_bytes"), Some(400.0));
+    assert_eq!(value("kubelet_volume_stats_available_bytes"), Some(250.0));
+    assert_eq!(value("kubelet_volume_stats_used_bytes"), Some(140.0));
+    assert_eq!(value("kubelet_volume_stats_inodes_used"), Some(3.0));
+    node.published.lock().unwrap().remove(&target);
+    node.record_publication(&target, "test.csi", Some("replacement".into()));
+    let mut claims = [claim];
+    node.add_usage(&mut claims);
+    assert!(claims[0].usage.is_none());
     Ok(())
 }

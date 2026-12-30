@@ -4,6 +4,7 @@
 mod block;
 pub(super) mod expansion;
 mod inline;
+mod stats;
 pub(super) mod server;
 #[cfg(target_os = "linux")]
 mod subpath;
@@ -49,6 +50,7 @@ struct Driver {
     client: GrpcClient,
     report: DriverReport,
     stage: bool,
+    stats: bool,
     expand: bool,
     single_node_modes: bool,
     volume_mount_group: bool,
@@ -112,7 +114,7 @@ pub(super) struct NodeVolumes {
     drivers: tokio::sync::RwLock<BTreeMap<String, Arc<Driver>>>,
     operations: Arc<tokio::sync::Mutex<()>>,
     /// Successful publications by target. The cleanup journal also contains pending intents.
-    published: Mutex<BTreeMap<PathBuf, String>>,
+    published: Mutex<BTreeMap<PathBuf, Arc<stats::Publication>>>,
     /// Mounts whose last NodeExpandVolume returned FailedPrecondition.
     expansion_blocked: Mutex<BTreeMap<String, HashSet<String>>>,
     enabled_by_server: AtomicBool,
@@ -150,14 +152,10 @@ impl NodeVolumes {
         }
     }
 
-    pub(super) fn record_publication(&self, target: &Path, driver: &str) {
-        self.published.lock().unwrap().insert(target.to_owned(), driver.to_owned());
-    }
-
     pub(super) fn published_counts(&self) -> BTreeMap<String, usize> {
         let mut counts = BTreeMap::new();
-        for driver in self.published.lock().unwrap().values() {
-            *counts.entry(driver.clone()).or_default() += 1;
+        for publication in self.published.lock().unwrap().values() {
+            *counts.entry(publication.driver.clone()).or_default() += 1;
         }
         counts
     }
@@ -208,6 +206,7 @@ impl NodeVolumes {
         Ok(Driver {
             client,
             stage: supports(1),
+            stats: supports(2),
             expand: supports(3),
             single_node_modes: supports(5),
             volume_mount_group: supports(6),
@@ -373,7 +372,7 @@ impl NodeVolumes {
             &driver,
             inputs,
             wire::Publish {
-                id: intent.id,
+                id: intent.id.clone(),
                 publish_context,
                 staging: intent.staging,
                 target: intent.target,
@@ -395,7 +394,7 @@ impl NodeVolumes {
             #[cfg(target_os = "linux")]
             subpath::finish_publish(&target, driver.filesystem_group(pod, inputs, readonly)?, _operation).await?;
         }
-        self.record_publication(&target, driver_name);
+        self.record_publication(&target, driver_name, (!block).then_some(intent.id));
         Ok(target)
     }
 
@@ -1032,6 +1031,7 @@ mod tests {
                 topology: BTreeMap::new(),
             },
             stage: false,
+            stats: false,
             expand: false,
             single_node_modes: false,
             volume_mount_group: false,

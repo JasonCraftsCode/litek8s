@@ -197,13 +197,20 @@ fn scan(registry: &Path, entries: &Inventory) -> Result<BTreeMap<PathBuf, Socket
 }
 
 pub(in crate::kube::agent) async fn run<R: PodRuntime>(agent: Arc<Agent<R>>) {
-    follow_registry(
+    let registry = follow_registry(
         agent.subscribe_link(),
         agent.csi.as_ref(),
         agent.dra.as_ref(),
         Path::new("/var/lib/kubelet/plugins_registry"),
-    )
-    .await;
+    );
+    if let Some(csi) = &agent.csi {
+        tokio::select! {
+            _ = registry => {}
+            _ = csi.poll_usage() => {}
+        }
+    } else {
+        registry.await;
+    }
 }
 
 async fn follow_registry(

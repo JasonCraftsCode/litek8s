@@ -730,7 +730,7 @@ impl<R: PodRuntime> Agent<R> {
             let path = csi.publish(pod, &pv_obj, &inputs, read_only).await.map_err(|e| e.to_string())?;
             self.track_claim(uid, crate::obs::node::ClaimRef {
                 namespace: ns.to_string(), claim: claim.to_string(), path: path.clone(),
-                capacity: capacity.map(|c| c as u64), block,
+                capacity: capacity.map(|c| c as u64), usage: None, block,
             });
             let prepared = if block {
                 Prepared::CsiBlock { path, read_only, claim: Some(binding) }
@@ -781,7 +781,7 @@ impl<R: PodRuntime> Agent<R> {
             }
         };
         if let Some(path) = data {
-            self.track_claim(uid, crate::obs::node::ClaimRef { namespace: ns.to_string(), claim: claim.to_string(), path, capacity: capacity.map(|c| c as u64), block });
+            self.track_claim(uid, crate::obs::node::ClaimRef { namespace: ns.to_string(), claim: claim.to_string(), path, capacity: capacity.map(|c| c as u64), usage: None, block });
         }
         Ok(prepared)
     }

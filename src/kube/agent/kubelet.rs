@@ -202,7 +202,7 @@ pub(super) async fn metrics_stream<R: PodRuntime>(agent: Arc<Agent<R>>, link: Ar
 
 /// Node, Pod and volume gauges and cumulative container terminations.
 async fn kubelet_metrics<R: PodRuntime>(agent: &Agent<R>) -> String {
-    let claims: Vec<_> = agent.claims.lock().unwrap().values().flatten().cloned().collect();
+    let claims = agent.metric_claims();
     let stats = agent.volume_stats.clone();
     let volumes = tokio::task::spawn_blocking(move || stats.lock().unwrap().samples(&claims)).await.unwrap_or_default();
     let node = agent.config().node_name.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
@@ -608,7 +608,7 @@ async fn kubelet_volume_block_reports_only_published_capacity() -> anyhow::Resul
     let (api, agent) = super::podcert_e2e::connected_agent(root.path()).await;
     for (name, capacity) in [("pod-disk", Some(2147483648)), ("unknown", None)] {
         agent.track_claim("pod", crate::obs::node::ClaimRef {
-            namespace: "ns".into(), claim: name.into(), path: root.path().join(name), capacity, block: true,
+            namespace: "ns".into(), claim: name.into(), path: root.path().join(name), capacity, block: true, usage: None,
         });
     }
     let text = proxy_volume_metrics(&api).await?;
@@ -629,7 +629,7 @@ async fn kubelet_volume_manager_counts_each_published_csi_target_once() -> anyho
     });
     let csi = agent.csi.as_ref().unwrap();
     for (target, driver) in [("p1", "a.csi"), ("p1", "a.csi"), ("p2", "a.csi"), ("p3", "b.csi")] {
-        csi.record_publication(&root.path().join(target), driver);
+        csi.record_publication(&root.path().join(target), driver, None);
     }
     let text = kubelet_metrics(&agent).await;
     let samples: Vec<_> = text.lines().filter(|line| line.starts_with("volume_manager_total_volumes")).collect();

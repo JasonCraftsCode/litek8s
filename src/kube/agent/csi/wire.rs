@@ -163,3 +163,29 @@ pub(super) struct Unmount {
     #[prost(string, tag = "2")]
     pub path: String,
 }
+
+#[derive(Clone, prost::Message)]
+pub(super) struct StatsRequest {
+    #[prost(string, tag = "1")]
+    pub id: String,
+    #[prost(string, tag = "2")]
+    pub path: String,
+}
+
+#[derive(Clone, prost::Message)]
+pub(super) struct StatsResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub usage: Vec<VolumeUsage>,
+}
+
+#[derive(Clone, prost::Message)]
+pub(super) struct VolumeUsage {
+    #[prost(int64, tag = "1")]
+    pub available: i64,
+    #[prost(int64, tag = "2")]
+    pub total: i64,
+    #[prost(int64, tag = "3")]
+    pub used: i64,
+    #[prost(int32, tag = "4")]
+    pub unit: i32,
+}
