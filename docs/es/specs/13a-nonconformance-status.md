@@ -6527,23 +6527,41 @@ restauró el inventario. El control final, las tres comprobaciones originales
 de las máquinas y el desmontaje salieron con 0. Exigir esos controles.
 SHA-256 del informe `a24abf9e3b19bf7daab47629d4847651cd9c1c5dce4a8f3dec40d8b79c206406`.
 
+### IP externa sin asignar con kube-proxy
+
+El caso 439 pasó por separado en `f1813c21` con E-proxy-137. Ambas
+versiones [comprueban la conectividad](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/network/service.go#L1313)
+por DNS, ClusterIP y una IP externa sin asignar. Hubo 44 éxitos
+históricos. Usar una red aislada y verificar que 203.0.113.250 no esté
+asignada. Una omisión por rechazo de admisión no cuenta como éxito.
+
+El arranque inicial se interrumpió al actualizar un ayudante antes de
+las pruebas. En máquinas KVM nuevas de Fedora, kube-proxy v1.37.3
+gestionó iptables en los tres nodos. Cuatro solicitudes TCP llegaron
+al servidor. Los contadores registraron tres paquetes por ClusterIP y
+uno por IP externa. No se añadieron direcciones ni rutas. El filtro de
+aislamiento de salida contó cero paquetes. Ginkgo, controles en vivo,
+JUnit estricto, vaciado y desmontaje pasaron con semilla 137003 y un
+trabajador. Persiste la limitación del proxy integrado.
+SHA-256 del informe `b9c9621390d8b87267bf819ede651dc823e033bcc4e7f1480c0a69cd0b1d3a73`.
+
 ### Punto de control
 
-**1.383 candidatos de litek8s, 9 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos abiertos.**
-De los 635 éxitos de la campaña, 113 coinciden con los 861
+**1.384 candidatos de litek8s, 8 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos abiertos.**
+De los 636 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
-casos iniciales, 416 tienen éxitos nuevos y 1.361 una decisión de alcance.
+casos iniciales, 417 tienen éxitos nuevos y 1.360 una decisión de alcance.
 Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 
 | Ruta | Con éxito | Sin éxito | Total |
 | --- | ---: | ---: | ---: |
-| Integrada | 1.064 | 124 | 1.188 |
-| Ampliada | 319 | 39 | 358 |
-| Subtotal planificado | 1.383 | 163 | 1.546 |
+| Integrada | 1.064 | 123 | 1.187 |
+| Ampliada | 320 | 39 | 359 |
+| Subtotal planificado | 1.384 | 162 | 1.546 |
 | Revisión | 0 | 1.198 | 1.198 |
 
-De los 1.219 casos reabiertos, 36 tienen nuevos éxitos (1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 10 E-proxy-137).
+De los 1.219 casos reabiertos, 37 tienen nuevos éxitos (1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137).
 Sigue en revisión uno de los 31 fallos P0. Los 23 casos B18 previamente
 abiertos cuentan con éxitos integrados verificados en `300eaf6d`.
 
-**Siguiente lote.** Verificar la IP externa y la recuperación del proxy en 439 y 99. Repetir 1192 y 1193 en la compilación final.
+**Siguiente lote.** Comprobar la recuperación del proxy supervisado en 99. Repetir 1192 y 1193 en la compilación final.

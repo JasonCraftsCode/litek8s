@@ -367,10 +367,13 @@ class RegressionReview(unittest.TestCase):
 
     def test_fixture_limits_preserve_the_original_failure_and_controls(self):
         rows = review.review()
-        for i, detail in ((433, "ServiceCIDR"), (439, "externalIP"), (1533, "NFS")):
+        for i, detail in ((433, "ServiceCIDR"), (1533, "NFS")):
             self.assertEqual(rows[i]["state"], "capability")
             self.assertIn(detail, rows[i]["reason"])
             self.assertEqual(rows[i]["assessed"], "failed")
+        self.assertEqual(rows[439]["assessed"], "failed")
+        self.assertEqual(rows[439]["pass_config"], "E-proxy-137")
+        self.assertIn("unassigned externalIP", rows[439]["reason"])
         for i in (1176, 1178, 1179, 1180, 1181):
             self.assertEqual(rows[i]["state"], "pattern")
             self.assertIn("versionless", rows[i]["reason"])
