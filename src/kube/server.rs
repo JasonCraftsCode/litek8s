@@ -6738,11 +6738,19 @@ impl ApiState {
         if !is_persistent_volume_claim(rt) {
             return Ok(obj);
         }
+        let check_quota = |obj: Value| {
+            if let Some(old) = old
+                && let Some(message) = super::quota::pvc_update_exceeded(&self.store, old, &obj)
+            {
+                return Err(ApiError::new(StatusCode::FORBIDDEN, "Forbidden", message));
+            }
+            Ok(obj)
+        };
         if sub.is_some() {
             if let Some(old) = old {
                 defaults::restore_stored_spec(old, &mut obj);
             }
-            return Ok(obj);
+            return check_quota(obj);
         }
         defaults::pvc(&mut obj, old);
         let mut errs = super::validation::validate(&rt.group, &rt.kind, &obj, old);
@@ -6760,7 +6768,7 @@ impl ApiState {
         if !errs.is_empty() {
             return Err(ApiError::invalid_fields(rt, &name_of(&obj), &errs));
         }
-        Ok(obj)
+        check_quota(obj)
     }
 
     fn prepare_create(
@@ -16431,6 +16439,43 @@ mod tests {
     async fn response_json(response: Response<Body>) -> Value {
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn pvc_resize_quota_charges_only_growth_and_rejects_overcommit() -> anyhow::Result<()> {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+        let ns = Some("default");
+        let rt = api.resource("", "persistentvolumeclaims").unwrap();
+        api.create_object("", "resourcequotas", ns, json!({
+            "metadata": {"name": "budget"},
+            "spec": {"hard": {"requests.storage": "6Gi", "persistentvolumeclaims": "2"}}
+        }))?;
+        for name in ["data", "other"] {
+            api.create_object("", "persistentvolumeclaims", ns, json!({
+                "metadata": {"name": name}, "spec": {"accessModes": ["ReadWriteOnce"],
+                    "resources": {"requests": {"storage": "1Gi"}}}
+            }))?;
+        }
+        let resize = |size, query: &[(&str, &str)]| snapshot_request(Method::PATCH, json!({
+            "spec": {"resources": {"requests": {"storage": size}}}
+        }), "application/merge-patch+json", query);
+        let read = || api.get_object("", "persistentvolumeclaims", "default", "data").unwrap();
+        api.patch(&rt, ns, "data", None, &resize("5Gi", &[])).await?;
+        let before = read();
+        assert_eq!(before["spec"]["resources"]["requests"]["storage"], "5Gi");
+        for query in [&[("dryRun", "All")][..], &[]] {
+            let error = api.patch(&rt, ns, "data", None, &resize("6Gi", query)).await.unwrap_err();
+            assert!(error.is_forbidden() && error.message.contains("requests.storage=1Gi"), "{error}");
+        }
+        let mut claim = read();
+        claim["status"]["allocatedResources"] = json!({"storage": "6Gi"});
+        assert!(api.update_status("", "persistentvolumeclaims", claim).unwrap_err().is_forbidden());
+        assert_eq!(read(), before);
+        let mut claim = before;
+        claim["status"]["allocatedResources"] = json!({"storage": "5Gi"});
+        api.update_status("", "persistentvolumeclaims", claim)?;
+        api.patch(&rt, ns, "data", None, &resize("4Gi", &[])).await?;
+        Ok(())
     }
 
     fn legacy_claim(name: &str, namespace: &str, source: Value, field: &str) -> Value {

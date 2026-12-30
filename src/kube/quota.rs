@@ -1,6 +1,6 @@
 //! ResourceQuota: what objects in a namespace use against a quota's `hard`
 //! limits. The controller writes it to `status.used`; admission rejects
-//! creates that would exceed it.
+//! creates and supported resource increases that would exceed it.
 
 use serde_json::{Map, Value, json};
 
@@ -319,6 +319,22 @@ pub(super) fn resize_exceeded(store: &Store, ns: &str, old: &Value, obj: &Value)
     exceeded_by(store, "", "pods", ns, obj, Some(old))
 }
 
+pub(super) fn pvc_update_exceeded(store: &Store, old: &Value, obj: &Value) -> Option<String> {
+    // Binding, finalizer changes and resize progress usually change no
+    // quota inputs. Avoid listing all namespace quotas on those writes.
+    if [
+        "/spec/resources/requests/storage",
+        "/spec/storageClassName",
+        "/spec/volumeAttributesClassName",
+        "/status/allocatedResources/storage",
+        "/status/currentVolumeAttributesClassName",
+        "/status/modifyVolumeStatus/targetVolumeAttributesClassName",
+    ].iter().all(|path| old.pointer(path) == obj.pointer(path)) {
+        return None;
+    }
+    exceeded_by(store, "", "persistentvolumeclaims", s(old, "/metadata/namespace"), obj, Some(old))
+}
+
 fn exceeded_by(store: &Store, group: &str, plural: &str, ns: &str, obj: &Value, old: Option<&Value>) -> Option<String> {
     let (quotas, _) = store.list("", "resourcequotas", Some(ns));
     for quota in &quotas {
@@ -520,6 +536,20 @@ mod tests {
             "storageClassName": "", "volumeAttributesClassName": class, "accessModes": ["ReadWriteOnce"],
             "resources": {"requests": {"storage": "1Gi"}}
         }})
+    }
+
+    #[test]
+    fn volume_attributes_class_quota_checks_the_destination_on_update() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        api.create_object("", "resourcequotas", Some("default"), class_quota("gold"))?;
+        api.create_object("", "persistentvolumeclaims", Some("default"), class_claim("first", "gold"))?;
+        let mut moving = api.create_object("", "persistentvolumeclaims", Some("default"), class_claim("moving", "silver"))?;
+        moving["spec"]["volumeAttributesClassName"] = json!("gold");
+        let error = api.update_object("", "persistentvolumeclaims", moving.clone()).unwrap_err();
+        assert!(error.is_forbidden() && error.message.contains("persistentvolumeclaims=1"), "{error}");
+        api.delete_named("", "persistentvolumeclaims", "default", "first")?;
+        api.update_object("", "persistentvolumeclaims", moving)?;
+        Ok(())
     }
 
     #[test]
