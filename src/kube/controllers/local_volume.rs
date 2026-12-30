@@ -648,19 +648,25 @@ pub(super) fn reserved_volume(api: &ApiState, claim: &Value) -> Option<Value> {
             reserved_for(pv, claim)
                 && !util::is_deleting(pv)
                 && (is_local(pv)
+                    || static_nfs_reservation(pv, claim)
                     || s(pv, "/spec/storageClassName") == s(claim, "/spec/storageClassName")
                         && pv.pointer("/spec/csi").is_none_or(Value::is_null))
         })
         .min_by_key(|pv| backing(pv).is_none() || !fits_claim(pv, claim))
 }
 
+// FindMatchingVolume considers an administrator's prebind before filtering
+// by class. Never extend this exception to external provisioning.
+fn static_nfs_reservation(pv: &Value, claim: &Value) -> bool {
+    filesystem(pv) && provisioner(pv).is_empty() && reserved_for(pv, claim)
+        && nfs_export(pv).is_some() && claim["spec"]["volumeAttributesClassName"].is_null()
+}
+
 /// A named class can be a static pool even when no StorageClass exists.
-/// For a classless PV, keep requiring an explicit selector. A claim handed
+/// Classless local disks still require a selector. A claim handed
 /// off for provisioning, cloning or restoring must never adopt unrelated data.
 pub(super) fn selects_static_volume(claim: &Value) -> bool {
-    claim["spec"]["storageClassName"]
-        .as_str()
-        .is_some_and(|class| !class.is_empty() || claim["spec"]["selector"].is_object())
+    claim["spec"]["storageClassName"].is_string()
         && s(
             claim,
             "/metadata/annotations/volume.beta.kubernetes.io~1storage-class",
@@ -761,7 +767,12 @@ fn selected_volume(api: &ApiState, claim: &Value) -> Option<Value> {
     }
     free_static_volumes(api, std::slice::from_ref(claim))
         .into_iter()
-        .find(|pv| labels.matches(pv))
+        .find(|pv| {
+            labels.matches(pv)
+                && (!s(claim, "/spec/storageClassName").is_empty()
+                    || !labels.is_empty()
+                    || pv["spec"]["nfs"].is_object())
+        })
 }
 
 pub(super) fn delayed_class(class: &Value) -> bool {
@@ -904,7 +915,8 @@ fn fits_claim(pv: &Value, claim: &Value) -> bool {
         .pointer("/spec/capacity/storage")
         .and_then(quantity::milli_of);
     let modes = pv.pointer("/spec/accessModes").and_then(Value::as_array);
-    s(pv, "/spec/storageClassName") == s(claim, "/spec/storageClassName")
+    (s(pv, "/spec/storageClassName") == s(claim, "/spec/storageClassName")
+        || static_nfs_reservation(pv, claim))
         && want.is_some_and(|want| capacity.is_some_and(|capacity| capacity >= want))
         && claim
             .pointer("/spec/accessModes")
@@ -1447,7 +1459,7 @@ mod tests {
 
     #[test]
     fn nfs_filesystem_binding_is_shared_and_retained() -> anyhow::Result<()> {
-        for request in ["automatic", "named", "reserved"] {
+        for request in ["automatic", "named", "reserved", "other-class", "classless"] {
             let api = open(None);
             let mut claim = json!({"metadata":{"name":"data"}, "spec":{
                 "storageClassName":"", "selector":{"matchLabels":{"pool":"shared"}},
@@ -1458,7 +1470,22 @@ mod tests {
                     "persistentVolumeReclaimPolicy":"Retain","nfs":{"server":"192.168.77.90","path":"/exports"}}});
             match request {
                 "named" => claim["spec"]["volumeName"] = json!("export"),
-                "reserved" => pv["spec"]["claimRef"] = json!({"namespace":"default","name":"data"}),
+                "reserved" | "other-class" => {
+                    pv["spec"]["claimRef"] = json!({"namespace":"default","name":"data"});
+                    if request == "other-class" {
+                        // A second PV for the same export can be reserved by
+                        // name before the claim has a UID (CreatePVCPV).
+                        pv["spec"]["storageClassName"] = json!("source");
+                        claim["spec"]["storageClassName"] = json!("destination");
+                    }
+                }
+                "classless" => {
+                    claim["spec"].as_object_mut().unwrap().remove("selector");
+                    let mut local = static_volume("host", "test", "2Gi");
+                    local["spec"]["accessModes"] = json!(["ReadWriteMany"]);
+                    api.create_object("", "persistentvolumes", None, local)?;
+                    reconcile_volume(&api, "host")?;
+                }
                 _ => {}
             }
             api.create_object("", "persistentvolumeclaims", Some("default"), claim)?;
@@ -1477,6 +1504,28 @@ mod tests {
             reconcile_volume(&api, "export")?;
             assert_eq!(get_pv(&api, "export")["status"]["phase"], "Released");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn nfs_block_prebind_is_never_a_filesystem_mount() -> anyhow::Result<()> {
+        let api = open(None);
+        let mut pv = static_volume("disk", "nfs", "2Gi");
+        pv["spec"].as_object_mut().unwrap().remove("hostPath");
+        pv["spec"]["nfs"] = json!({"server":"10.0.0.1","path":"/exports"});
+        pv["spec"]["volumeMode"] = json!("Block");
+        api.create_object("", "persistentvolumes", None, pv)?;
+        let mut pvc = api.create_object("", "persistentvolumeclaims", Some("default"), json!({
+            "metadata":{"name":"data"}, "spec":{"volumeName":"disk", "storageClassName":"",
+                "volumeMode":"Block","accessModes":["ReadWriteOnce"],"resources":{"requests":{"storage":"1Gi"}}}
+        }))?;
+        reconcile_claim(&api, "default", "data")?;
+        let pv = get_pv(&api, "disk");
+        assert!(bound_to(&pv, &get_claim(&api)));
+        assert!(backing(&pv).is_none());
+        assert!(!mountable(&pv, &get_claim(&api)));
+        pvc["spec"]["volumeMode"] = json!("Filesystem");
+        assert!(!prebound_block(&pv, &pvc));
         Ok(())
     }
 
