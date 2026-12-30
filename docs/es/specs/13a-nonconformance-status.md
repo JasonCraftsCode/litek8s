@@ -4075,7 +4075,7 @@ El SHA-256 del proceso auxiliar independiente fue
 | 332 79e60181 | `/var/tmp/lk-external332.hMrjzrzv/CONTENTS.sha256` | `e24e0a29fd270d1a71a6d628ead7f2f614b117106c1331cce4f9a04bcd09959e` |
 | 2093,2130,2167,2204,2317 local 79e60181 | `/var/tmp/lkworker5.rCsOkCA0/CONTENTS.sha256` | `903eab10f5099e436758d94a337de722abf26dad473b2633dfa0454f1f2fe2bc` |
 
-### Punto de control
+### Vigésimo primer punto de control
 
 **1.201 candidatos distintos de litek8s, 1.393 exclusiones y 150 casos abiertos.**
 De los 453 éxitos de la campaña, 113 coinciden con los 861
@@ -4090,5 +4090,203 @@ Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 | Subtotal planificado | 1.201 | 343 | 1.544 |
 | Revisión | 0 | 1.200 | 1.200 |
 
-La **siguiente ejecución** comprueba los demás reinicios de nodos, la
-sobrecarga de RuntimeClass, la limpieza de CSI y los límites de asignación.
+## 2026-12-29 · Reinicios con CSI y rechazo por capacidad
+
+El ejecutor v1.37.3 usó un proceso y la semilla 137003. Los pares de
+códigos corresponden al ejecutor y al verificador en vivo. Las pruebas
+usaron máquinas desechables en Fedora con redes privadas y credenciales
+propias de cada ejecución.
+
+### Reinicio de nodo con volúmenes CSI reales
+
+| Revisión | IDs | Observación | Salidas |
+| --- | --- | --- | --- |
+| `79e60181` | 1552, 1553, 1554 | En lk2 el primer Pod conservó su UID, contenedor, inodo y resumen de 64 bytes tras 22,50 segundos. Tanto la eliminación gradual como la inmediata con el agente parado retiraron el montaje del UID correcto tras la recuperación. | 0 / 0 |
+
+Cada reinicio cambió el PID del agente y actualizó el latido del nodo.
+Los cuatro contenedores del controlador hostpath mantuvieron su
+identidad. La comprobación inicial del directorio devolvió 1 porque
+el controlador conservó un `state.json` vacío. La revisión posterior
+confirmó la ausencia de volúmenes, conexiones y montajes residuales.
+La limpieza y el desmontaje devolvieron 0.
+
+Los casos 1255 y 1335 pasaron por separado en `79e60181` con códigos
+0 / 0. Tras reiniciar el nodo, el dispositivo de bloque (7:0) y el
+volumen ext4 devolvieron resúmenes idénticos de 64 bytes tras 22,33 y
+22,36 segundos. Los PID de las cargas, UID de los Pods e identificadores
+de los contenedores se mantuvieron mientras cambiaron los PID de los
+agentes. Ambos nodos actualizaron su latido Ready.
+
+En 1238 el controlador CSI de prueba y la política de propagación
+pasaron en `79e60181` con códigos 0 / 0. La solicitud en eliminación
+siguió protegida. El consumidor montado y su proceso sobrevivieron.
+Las lecturas del historial RPC tuvieron éxito cuatro veces antes
+del reinicio y 93 después. Una falló durante el reinicio. No hubo
+NodeUnpublishVolume prematuro. La revisión inicial de las máquinas y
+el proceso global devolvieron 1. Tras retirar con comprobaciones un
+socket inactivo en lk2, todos los controles y el desmontaje devolvieron 0.
+
+En la misma revisión, 1317 y 1318 pasaron con códigos 0 / 0. Las
+eliminaciones con cero y 30 segundos de gracia respectivamente se
+solicitaron con el agente de lk2 parado. Tanto los montajes normales
+como los de subPath coincidieron con los del contenedor y desaparecieron
+tras la recuperación. El PID del agente pasó de 3329 a 3939 y a 4835.
+
+### Rechazo por capacidad
+
+Con el seguimiento activo, los casos 1228–1230 pasaron en `5ae348ce`
+con códigos 0 / 0. Para una solicitud de 1 GiB el controlador de prueba
+anunció 1 MiB, ninguna capacidad y 1 MiB por nodo, respectivamente.
+Cada UID de Pod tuvo un evento FailedScheduling y una condición
+Unschedulable por almacenamiento insuficiente. No apareció ningún
+PV, conexión de volumen ni montaje del consumidor. La primera revisión
+de las máquinas y el proceso global devolvieron 1 por tres sockets
+inactivos. La limpieza protegida, los controles repetidos y el
+desmontaje tuvieron éxito.
+
+### Puntuación por capacidad
+
+Los casos 1231–1233 pasaron en `5ae348ce` con códigos 0 / 0. Los cuatro
+consumidores tuvieron solicitudes vinculadas, raíces de montaje visibles
+en los nodos y llamadas correspondientes de publicación y retirada.
+La primera comprobación y el proceso global volvieron a devolver 1 por
+tres sockets inactivos. La limpieza protegida, los controles finales
+y el desmontaje tuvieron éxito.
+
+| ID | lk1 | lk2 | lk3 | Ubicación |
+| --- | ---: | ---: | ---: | --- |
+| 1231 | 10 GiB | 100 GiB | 10 GiB | lk2 |
+| 1232 | 200 GiB | 20 GiB | 20 GiB | lk1 |
+| 1233 | 10 GiB | 10 GiB | 100 GiB | lk3 × 2 |
+
+La mayor capacidad coincidió con el único nodo con controlador
+admisible y afinidad obligatoria. Mantener estos casos como regresiones
+de ubicación y montaje. Para aislar la puntuación, ejecutar las tres
+pruebas `controllers::scheduler::tests::csi_capacity`. Todas pasaron.
+Con ambos destinos admisibles, la prueba de competencia eligió el nodo
+más ocupado con 100 GiB y cambió al otro tras aumentar su capacidad de
+10 a 200 GiB.
+
+### Comparación de instantáneas con Kubernetes original
+
+Los [casos de métricas](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_snapshot.go#L349-L382)
+crean la solicitud sin añadirla a la lista de [limpieza del controlador](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/base.go#L242-L253).
+Ambas versiones fijadas siguen ese orden. Los casos 1221 y 1222 en
+Kubernetes v1.37.3 original pasaron con códigos 0 / 0 y coincidieron
+los tres incrementos de métricas. Los aprovisionadores terminaron
+12,258 y 12,291 segundos antes de retirar las PVC. En litek8s los Pods
+del controlador desaparecieron 1,845 y 1,774 segundos antes de la
+retirada. Se desconoce el instante exacto de salida de sus procesos.
+
+Ambos entornos conservaron dos clases de instantáneas y dos PV en
+Released. Kubernetes original conservó ambos finalizadores de PV sin
+marca de eliminación. En litek8s los volúmenes tenían marcas de
+eliminación y solo el finalizador del aprovisionador externo. No aparece
+DeleteVolume en los registros disponibles. Mantener las comprobaciones
+como diagnósticos desechables. `ffb02fee` las excluye de las ejecuciones
+repetibles hasta que el controlador activo pueda recuperar los volúmenes.
+
+### Jobs que nunca terminaron
+
+En `4e9e9efb` los casos 89 y 94 fallaron con códigos 1 / 1. Durante
+cinco minutos reales el CronJob de 89 creó cinco Jobs activos. Cada
+uno tenía un límite de un reintento. El comando terminó con código 1
+y se reinició hasta cinco veces. No había un Job fallido para limpiar
+el historial. El caso 94 almacenó un CronJob con `bad-time-zone` y
+devolvió HTTP 201. Ambos entornos quedaron limpios.
+
+El [controlador de Kubernetes](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/controller/job/job_controller.go#L1666-L1689)
+cuenta los reinicios de contenedores normales y de inicio en Pods
+Running y Pending de Jobs OnFailure. La misma regla aparece en
+v1.33.13. Una regresión local mostró la ausencia de FailureTarget.
+`c0972547` guarda esa decisión antes de eliminar los Pods y espera a
+que se detengan. Pasaron las 53 pruebas específicas de Job y CronJob.
+Repetir 89 al cambiar los minutos reales y 94 con la validación de
+zonas de `517f4132`.
+
+### Desalojo por prioridad durante una parada gradual
+
+El [caso 1100](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/scheduling/preemption.go#L314-L470)
+falló en `4e9e9efb` con códigos 1 / 1. La prueba de v1.32 usa una
+espera preStop de 79 segundos y 80 segundos de gracia. Los 30 Pods
+de prioridad baja se ejecutaron y fueron desalojados. Ninguno de los
+15 Pods de prioridad alta recibió una nominación antes de expirar
+el plazo. Solo siete recibieron alguna. Los 15 llegaron a ejecutarse,
+pero también se desalojaron 13 Pods de prioridad media. Se eliminaron
+los 75 Pods y los recursos sintéticos.
+
+Una reproducción con dos plazas dejó el segundo Pod de prioridad
+media sin nominación. `be095a00` evita contar dos veces a la víctima
+y a su sustituto al simular el desalojo. La asignación real sigue
+esperando la liberación del dispositivo. Pasaron las 104 pruebas
+específicas. Repetir con 75 Pods y verificar cada nominación antes
+de acreditar el caso.
+
+### Control local de bloque
+
+El caso 2215 pasó en `aff32ff2` con códigos 0 / 0. El volumen estático
+Block se vinculó antes de crear el Pod. La afinidad eligió lk2.
+El agente notificó FailedMount para el UID correcto porque los
+dispositivos de bloque sin formato requieren un controlador CSI.
+No se inició ningún contenedor ni se publicó ningún volumen.
+
+### Requisitos de red
+
+El caso 327 se omitió en `4e9e9efb` con códigos 0 / 1. El cliente
+y el servidor se ejecutaron en nodos diferentes. El núcleo
+6.8.0-147-generic carecía de CONFIG_NF_CONNTRACK_PROCFS y falló la
+comprobación `which conntrack` del ejecutor. El ajuste de la máquina
+era de 60 segundos. No se midió el temporizador real de CLOSE_WAIT
+frente a los 3.600 segundos esperados.
+
+La consulta de ruta de 426 devolvió Network is unreachable en Fedora,
+código 2. No se enviaron paquetes. `15c1c2e8` conserva el fallo anterior
+hasta que un entorno de doble pila pueda alcanzar el destino IPv6 público.
+
+### Evidencia privada
+
+Se verificaron los árboles de Git por contenido al aplicar los parches en Fedora.
+La compilación de producción para Linux musl usó Rust 1.100.1 y PGO.
+El SHA-256 del proceso auxiliar independiente fue
+`e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4`.
+
+| Revisión | Árbol | SHA-256 del servidor |
+| --- | --- | --- |
+| `4e9e9efb` | `f98ccb1f6db063042e601c498e9cfa82452fb769` | `432f60e44326e897c1cced0ff86f4f716b6b04a134e02d97d4daf5c47d5ee656` |
+| `5ae348ce` | `a4884f40eae9284a08d6a03a9df1750784cf2571` | `6195784f22e04a9a73f2721b9bf5fdde7c9f56122dc9e89e4b50e803f6afb599` |
+| `79e60181` | `b676d62796ac671d3f2da169e0b3e7dbe5fe18e5` | `b91e59cd2fd92a957a3d4524a04ce159b977a5e4c7bf4e9a4e48578e933ac62a` |
+| `aff32ff2` | `d753b44943cec7d7c86382da4bfd871b9b52c385` | `1201990ae1468826ecd8a177a9b17e4e4e54102fc71afba34dbefd4c50141bb5` |
+| `de069611` | `5512a13d7795b7b26c4bc56fcf2e2c298737c412` | `dd567f885d2ee84d569f53411d20c988900a087e927bee528d3710aa6d58b859` |
+
+| Ejecución | Manifiesto en Fedora | SHA-256 |
+| --- | --- | --- |
+| 89,94 4e9e9efb | `/var/tmp/lk-cron89.q4kth1dH/CONTENTS.sha256` | `67111b5a2a674ce12d1a3f841212a98549b9838d421be4fbdd5159710bff50a9` |
+| 1100 4e9e9efb | `/var/tmp/lk-preempt1100.13yL4J26/CONTENTS.sha256` | `2ade1903b5b0a5ea5d27366b956b8cc9c15cc5556898a4ad5231d76fbc42d0f7` |
+| 327 4e9e9efb | `/var/tmp/lk-close327.GhIY92Nn/CONTENTS.sha256` | `9db0a8e18bc04d052fedf356e7804b3a766674953b38e02eac75929558aa0b5f` |
+| PGO de069611 | `/var/tmp/lk13a-de069611.QvEeM7K3/CONTENTS.sha256` | `243861af6326c413a088b3f4f29a6de179e853463df2d232bd7cd7e7dd976e25` |
+| 1228,1229,1230 5ae348ce | `/var/tmp/lk1228.BbVusIZr/CONTENTS.sha256` | `711d9d9ee877ac236e1c1bea4eb46eadb19cee76c5d849f4557eebda0dee9d4f` |
+| MAP 1231,1232,1233 5ae348ce | `/var/tmp/lk1231.Cmg6yCAo/CONTENTS.sha256` | `22e354cba738b6a7a3e0e38e9a4eb188ca67a090f2120193f47a8b7ae7094303` |
+| Estándar 1221,1222 | `/var/tmp/lk-stock-snap.jeB8LFon/CONTENTS.sha256` | `d4f670fba91b8cfd0950116f58ee817acfd65a5a84922e10cfb265099b665127` |
+| 1552,1553,1554 local 79e60181 | `/var/tmp/lkcsirestart.pW6envUZ/CONTENTS.sha256` | `5b2f610bbb09aeacbe6933eb6cd62c3b9e01526b8c9bffb47c857d40ca2c95b5` |
+| 1255,1335 local 79e60181 | `/var/tmp/lkcsiblock.69QKKZMH/CONTENTS.sha256` | `0851497ae2b71d08054d6b7ba0944a67d979c13d2f956c5b4acf5e71691cde5f` |
+| 1238 local 79e60181 | `/var/tmp/lk1238.1LjUXBti/CONTENTS.sha256` | `e1e007959091c2b3a542dc9c50ffa34307e665b2396db12760776acafc04bb46` |
+| 1317,1318 local 79e60181 | `/var/tmp/lk1317.li5cxf45/CONTENTS.sha256` | `e9a11be31e82d892a30eebe26b02b4893ab9cd93458f003f9558ac21b92d7c94` |
+| 2215 aff32ff2 | `/var/tmp/lk2215.RWX4juRJ/CONTENTS.sha256` | `9ba0b0d1d307a9cbc52619e39ae98b4c426113dc9a90ff2b695c6b855eeb631f` |
+
+### Punto de control
+
+**1.216 candidatos distintos de litek8s, 1.396 exclusiones y 132 casos abiertos.**
+De los 468 éxitos de la campaña, 113 coinciden con los 861
+[éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
+casos iniciales, 249 tienen éxitos nuevos y 1.396 una decisión de alcance.
+Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
+
+| Ruta | Con éxito | Sin éxito | Total |
+| --- | ---: | ---: | ---: |
+| Integrada | 993 | 205 | 1.198 |
+| Ampliada | 223 | 123 | 346 |
+| Subtotal planificado | 1.216 | 328 | 1.544 |
+| Revisión | 0 | 1.200 | 1.200 |
+
+La **siguiente ejecución** comprueba el historial de Jobs, la sobrecarga de
+RuntimeClass, el desalojo por prioridad y la asignación de dispositivos.

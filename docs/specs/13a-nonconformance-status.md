@@ -3819,7 +3819,7 @@ release builds used Rust 1.100.1 and PGO. The separate shim SHA-256 was
 | 332 79e60181 | `/var/tmp/lk-external332.hMrjzrzv/CONTENTS.sha256` | `e24e0a29fd270d1a71a6d628ead7f2f614b117106c1331cce4f9a04bcd09959e` |
 | 2093,2130,2167,2204,2317 local 79e60181 | `/var/tmp/lkworker5.rCsOkCA0/CONTENTS.sha256` | `903eab10f5099e436758d94a337de722abf26dad473b2633dfa0454f1f2fe2bc` |
 
-### Checkpoint
+### Twenty-first checkpoint
 
 **1,201 distinct litek8s candidates, 1,393 exclusions and 150 open cases.**
 Of 453 campaign passes, 113 overlap the 861 credited
@@ -3834,5 +3834,189 @@ These figures span revisions. No full sweep ran.
 | Planned subtotal | 1,201 | 343 | 1,544 |
 | Review | 0 | 1,200 | 1,200 |
 
-**Next run** checks the remaining worker restarts, RuntimeClass
-overhead, CSI cleanup and allocation limits.
+## 2026-12-29 · CSI worker restarts and capacity rejection
+
+The v1.37.3 driver used one worker and seed 137003. Exit pairs refer
+to the driver and live checker. The checks ran on disposable Fedora
+guests with private networking and per-run credentials.
+
+### Worker restart with real CSI volumes
+
+| Revision | IDs | Observation | Exits |
+| --- | --- | --- | --- |
+| `79e60181` | 1552, 1553, 1554 | On lk2 the first Pod kept its UID, container, inode and 64-byte digest after 22.50 seconds. Graceful and zero-grace deletion while the agent was down both removed the correct UID mount on recovery. | 0 / 0 |
+
+Each worker restart changed the agent PID and advanced its heartbeat.
+All four hostpath driver containers retained their identities. The
+initial directory check exited 1 because the driver kept an empty
+`state.json`. The follow-up confirmed that no volume, attachment or
+mount remained. Drain and teardown exited 0.
+
+Cases 1255 and 1335 passed separately on `79e60181` with exits 0 / 0.
+After worker restart the raw block device (7:0) and ext4 volume
+returned identical 64-byte digests after 22.33 and 22.36 seconds.
+Workload PIDs, Pod UIDs and container IDs remained unchanged while
+agent PIDs changed. Both Ready heartbeats advanced.
+
+In 1238 the deployed CSI mock and propagation policy passed on
+`79e60181` with exits 0 / 0. The terminating claim stayed protected.
+The mounted consumer and its process survived. RPC history reads
+succeeded four times before the restart and 93 times after it.
+One failed during restart. No early NodeUnpublishVolume occurred.
+The first guest check and wrapper exited 1. After guarded removal of
+one dead socket on lk2 all checks and teardown exited 0.
+
+On the same revision, 1317 and 1318 passed with exits 0 / 0.
+Deletion with zero and 30 seconds of grace respectively took place
+while the agent on lk2 was stopped. Both the regular and subPath
+mounts matched the container's mounts and disappeared after recovery.
+The worker PID went from 3329 to 3939 to 4835.
+
+### Capacity rejection
+
+With tracking enabled, cases 1228–1230 all passed on `5ae348ce`
+with exits 0 / 0. For a 1 GiB request the mock advertised 1 MiB,
+no capacity and 1 MiB per node respectively. Each matching Pod UID
+had both a FailedScheduling event and an Unschedulable condition
+identifying insufficient storage. No PV, attachment or consumer mount
+appeared. The first guest check and wrapper exited 1 due to three
+dead driver sockets. Guarded cleanup, the repeated guest checks and
+teardown succeeded.
+
+### Capacity scoring
+
+Cases 1231–1233 passed on `5ae348ce` with exits 0 / 0. All four
+consumers had Bound claims, node-visible mount roots and matching
+publish and unpublish calls. The first guest check and wrapper again
+exited 1 for three inactive sockets. The guarded cleanup, final
+checks and teardown passed.
+
+| ID | lk1 | lk2 | lk3 | Placement |
+| --- | ---: | ---: | ---: | --- |
+| 1231 | 10 GiB | 100 GiB | 10 GiB | lk2 |
+| 1232 | 200 GiB | 20 GiB | 20 GiB | lk1 |
+| 1233 | 10 GiB | 10 GiB | 100 GiB | lk3 × 2 |
+
+The highest capacity coincided with the only eligible driver node
+and required affinity. Keep these as placement and mount regressions.
+For independent scoring run the three `controllers::scheduler::tests::csi_capacity`
+tests. All passed. With both pools eligible, the competing-pools
+test chose the busier node with 100 GiB and switched to the other
+node after its capacity rose from 10 to 200 GiB.
+
+### Stock snapshot comparison
+
+The [metrics cases](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_snapshot.go#L349-L382)
+create the claim without adding it to the list in [mock cleanup](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/base.go#L242-L253).
+Both pins have this order. The stock v1.37.3 comparison of 1221 and
+1222 passed with exits 0 / 0 and matched all three metric increments.
+The provisioners exited 12.258 and 12.291 seconds before PVC removal.
+On litek8s the mock Pods disappeared 1.845 and 1.774 seconds before
+removal. Their exact process exit times are unknown.
+
+Both environments retained two snapshot classes and two Released
+PVs. Stock retained both PV finalizers without deletion timestamps.
+On litek8s the volumes had deletion timestamps and only the external
+provisioner finalizer. No DeleteVolume appeared in the available logs.
+Keep the assertions as disposable diagnostics. `ffb02fee` holds them
+out of repeatable runs until the live driver can reclaim the volumes.
+
+### Jobs that never finished
+
+On `4e9e9efb` cases 89 and 94 both failed with exits 1 / 1. During
+five real minutes the CronJob in 89 created five active Jobs.
+Each had a backoff limit of one. The command exited 1 and restarted
+up to five times. No failed Job existed for history collection. Case
+94 stored a CronJob with `bad-time-zone` and returned HTTP 201.
+Both fixtures drained.
+
+The [upstream controller](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/controller/job/job_controller.go#L1666-L1689)
+counts regular and init container restarts in Running and Pending
+Pods for OnFailure Jobs. The same rule appears in v1.33.13. A local
+regression showed the missing FailureTarget. `c0972547` persists
+that decision before deleting the Pods and waits for them to stop.
+All 53 focused Job and CronJob tests passed. Repeat 89 at actual
+minute boundaries and 94 with the zone validation in `517f4132`.
+
+### Preemption during graceful shutdown
+
+[Case 1100](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/scheduling/preemption.go#L314-L470)
+failed on `4e9e9efb` with exits 1 / 1. The v1.32 test uses a
+79-second preStop sleep and 80-second grace period. All 30 low
+priority Pods ran and were preempted. None of the 15 high priority
+Pods received a nomination before grace expired. Only seven ever
+received one. All 15 eventually ran, but 13 medium priority Pods
+were themselves preempted. All 75 Pods and the synthetic resources
+drained.
+
+A two-slot reproduction left the second medium Pod without a
+nomination. `be095a00` stops charging the victim and its nominee
+twice during preemption simulation. Real placement still waits for
+device release. All 104 focused tests passed. Repeat the 75-Pod run
+and check every nomination before credit.
+
+### Local Block control
+
+Case 2215 passed on `aff32ff2` with exits 0 / 0. The static Block
+volume bound before Pod creation. Affinity selected lk2. The agent
+reported FailedMount for the correct UID because raw block volumes
+require a CSI driver. No container started or volume was published.
+
+### Network prerequisites
+
+Case 327 skipped on `4e9e9efb` with exits 0 / 1. The client and
+server ran on different nodes. Kernel 6.8.0-147-generic lacked
+CONFIG_NF_CONNTRACK_PROCFS and the executor's `which conntrack` check
+failed. The guest setting was 60 seconds. No live CLOSE_WAIT timer
+was measured against the expected 3,600 seconds.
+
+The route-only check for 426 returned Network is unreachable on
+Fedora, exit 2. It sent no packets. `15c1c2e8` preserves the previous
+failure until a dual-stack fixture can reach the public IPv6 target.
+
+### Private evidence
+
+The Fedora builds verified the patched Git trees by content. Linux musl
+release builds used Rust 1.100.1 and PGO. The separate shim SHA-256 was
+`e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4`.
+
+| Revision | Tree | Server SHA-256 |
+| --- | --- | --- |
+| `4e9e9efb` | `f98ccb1f6db063042e601c498e9cfa82452fb769` | `432f60e44326e897c1cced0ff86f4f716b6b04a134e02d97d4daf5c47d5ee656` |
+| `5ae348ce` | `a4884f40eae9284a08d6a03a9df1750784cf2571` | `6195784f22e04a9a73f2721b9bf5fdde7c9f56122dc9e89e4b50e803f6afb599` |
+| `79e60181` | `b676d62796ac671d3f2da169e0b3e7dbe5fe18e5` | `b91e59cd2fd92a957a3d4524a04ce159b977a5e4c7bf4e9a4e48578e933ac62a` |
+| `aff32ff2` | `d753b44943cec7d7c86382da4bfd871b9b52c385` | `1201990ae1468826ecd8a177a9b17e4e4e54102fc71afba34dbefd4c50141bb5` |
+| `de069611` | `5512a13d7795b7b26c4bc56fcf2e2c298737c412` | `dd567f885d2ee84d569f53411d20c988900a087e927bee528d3710aa6d58b859` |
+
+| Run | Fedora manifest | SHA-256 |
+| --- | --- | --- |
+| 89,94 4e9e9efb | `/var/tmp/lk-cron89.q4kth1dH/CONTENTS.sha256` | `67111b5a2a674ce12d1a3f841212a98549b9838d421be4fbdd5159710bff50a9` |
+| 1100 4e9e9efb | `/var/tmp/lk-preempt1100.13yL4J26/CONTENTS.sha256` | `2ade1903b5b0a5ea5d27366b956b8cc9c15cc5556898a4ad5231d76fbc42d0f7` |
+| 327 4e9e9efb | `/var/tmp/lk-close327.GhIY92Nn/CONTENTS.sha256` | `9db0a8e18bc04d052fedf356e7804b3a766674953b38e02eac75929558aa0b5f` |
+| PGO de069611 | `/var/tmp/lk13a-de069611.QvEeM7K3/CONTENTS.sha256` | `243861af6326c413a088b3f4f29a6de179e853463df2d232bd7cd7e7dd976e25` |
+| 1228,1229,1230 5ae348ce | `/var/tmp/lk1228.BbVusIZr/CONTENTS.sha256` | `711d9d9ee877ac236e1c1bea4eb46eadb19cee76c5d849f4557eebda0dee9d4f` |
+| MAP 1231,1232,1233 5ae348ce | `/var/tmp/lk1231.Cmg6yCAo/CONTENTS.sha256` | `22e354cba738b6a7a3e0e38e9a4eb188ca67a090f2120193f47a8b7ae7094303` |
+| Stock 1221,1222 | `/var/tmp/lk-stock-snap.jeB8LFon/CONTENTS.sha256` | `d4f670fba91b8cfd0950116f58ee817acfd65a5a84922e10cfb265099b665127` |
+| 1552,1553,1554 local 79e60181 | `/var/tmp/lkcsirestart.pW6envUZ/CONTENTS.sha256` | `5b2f610bbb09aeacbe6933eb6cd62c3b9e01526b8c9bffb47c857d40ca2c95b5` |
+| 1255,1335 local 79e60181 | `/var/tmp/lkcsiblock.69QKKZMH/CONTENTS.sha256` | `0851497ae2b71d08054d6b7ba0944a67d979c13d2f956c5b4acf5e71691cde5f` |
+| 1238 local 79e60181 | `/var/tmp/lk1238.1LjUXBti/CONTENTS.sha256` | `e1e007959091c2b3a542dc9c50ffa34307e665b2396db12760776acafc04bb46` |
+| 1317,1318 local 79e60181 | `/var/tmp/lk1317.li5cxf45/CONTENTS.sha256` | `e9a11be31e82d892a30eebe26b02b4893ab9cd93458f003f9558ac21b92d7c94` |
+| 2215 aff32ff2 | `/var/tmp/lk2215.RWX4juRJ/CONTENTS.sha256` | `9ba0b0d1d307a9cbc52619e39ae98b4c426113dc9a90ff2b695c6b855eeb631f` |
+
+### Checkpoint
+
+**1,216 distinct litek8s candidates, 1,396 exclusions and 132 open cases.**
+Of 468 campaign passes, 113 overlap the 861 credited
+[historical passes](../../compat/NONCONFORMANCE.md). Of the original
+1,777 cases, 249 have new passes and 1,396 have scope decisions.
+These figures span revisions. No full sweep ran.
+
+| Route | With a pass | Without a pass | Total |
+| --- | ---: | ---: | ---: |
+| Bundled | 993 | 205 | 1,198 |
+| Extended | 223 | 123 | 346 |
+| Planned subtotal | 1,216 | 328 | 1,544 |
+| Review | 0 | 1,200 | 1,200 |
+
+**Next run** checks Job history, RuntimeClass overhead, priority
+preemption and device allocation.
