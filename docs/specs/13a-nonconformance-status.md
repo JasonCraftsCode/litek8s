@@ -6227,43 +6227,97 @@ separate from exact revision credit. Summary SHA-256
 | 702, 809, 814, 822, 824, 827 | `749dcb183da97dfb3fe15ce42a436147e1bbee4925fb43a1d335db7d17f63923` | `2955fd13bed96fa7474abe580175809ec8a07c3ad87858047c0a51cf8430ebb4` |
 | 719–731, 734–747 | `3cedec83c23c3c59c94f7b5bb9738820121475a7fc8ab67e59285ca382abe75a` | `35ef3253df761966e6d4e449f8122076a76b73e67200d48735711790d59d4eb5` |
 
+#### Pod resize verification on `7b2abb3b`
+
+**69 new passes, 33 passing controls, no failures, skips or retries.**
+The stock Kubernetes v1.37.3 suite ran with seed 137003 and one worker
+per fixture. The seven target reports cover the exact inventory once
+(B20, B21 and B22 contribute 17, 31 and 21). The last two reports
+repeat existing passes. The original failures and upstream CI samples
+remain in the catalog and history.
+
+The Fedora amd64 host built a temporary archive. Its product sources and
+build inputs matched `7b2abb3b` before and after the release build.
+Other campaign files in that archive came from an earlier revision.
+Across nine isolated KVM clusters and nine driver VMs, the 27 Ready nodes
+ran Ubuntu 24.04.5 amd64 with crun 1.14.1, WireGuard, writable cgroup v2
+CPU and memory delegation and no swap. Each had 1 vCPU, 512 MiB of RAM
+and separate 8 GiB OS and data disks. Allocatable CPU was 1000m and
+memory was 446906368–446910464 bytes. All 81 node checks verified the
+running binaries and stable server PIDs. Exact JUnit selection, live
+checks, exits, drains and cleanup passed. All 99 ports were released
+and no guests, overlays, tunnels or fixture kubeconfigs remained.
+There was no OOM evidence.
+
+| Case and Pod UID | Observed parent and child cgroups |
+| --- | --- |
+| 580 · `4332e0ca-dc2d-475f-9d46-d9cfd72af699` | Parent, app and restartable init quotas changed 8000 → 8500 → 8000 with period 100000 and weight 4. Each child restarted once per change. |
+| 630 · `5a33a8b7-2de1-4427-9019-232b29f167cb` | Same quota and weight changes with zero restarts. |
+| 642 · `acb309c2-1986-4674-a599-f6ff89f29e1e` | Parent quota changed 9000 → 9500 → 9000 and memory 105 → 110 → 105 MiB. The child kept quota 3000 and 45 MiB without restarting. |
+| 698 · `61746375-f719-41bc-971a-e0e611b7d10d` | Both memory ceilings fell from 35 to 30 MiB. At generation 3 the grant was 10 KiB, below the 1998848 bytes in use. Both limits stayed at 30 MiB until generation 4 restored 35 MiB. |
+
+In 698 the node reported `PodResizeInProgress=True` with reason `Error`
+and emitted `ResizeError`. Recovery emitted `ResizeCompleted`.
+The container kept ID `crun://eca8c2df848c2b5ff0658d6485be5126` with zero
+restarts. These runs cover bundled crun. External CRI and fixed-budget
+microVMs remain outside the verified resize path.
+
+| Verified artifact | Digest |
+| --- | --- |
+| Git tree for `src` | `d5c2ea409e0a6a1288bc32e1f4775cb737761c0c` |
+| Build inputs SHA-256 | `140cb327281d088523c84e08edbd1531fa18e1298fa48dd53691b91ba8d473fc` |
+| Server SHA-256 | `1a4a95fca2c38c48b0fb906d15db88e5fd57b9f50da8623233586b2a3278a77b` |
+| Shim SHA-256 | `e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4` |
+| Fedora `/var/tmp/lk-plrfinal.4TbBoW6g/FINAL.sha256` SHA-256 | `d54912431f210c975a38ec00ae32b8d47af373617deabe4a67a7573583940b0f` |
+
+| Cases | Original report SHA-256 |
+| --- | --- |
+| 580, 581, 630, 631, 632 | `84cedf2e2377b3f31234cb2da4b6fadd965bd4214dac42d19b2145f1d184df32` |
+| 582, 590, 594, 602, 610, 614, 622, 633, 644, 648, 659, 670, 674, 685, 689 | `cdb33c2a6d1bebbf50d34fd4d7d135287ea820cb1c0f8d1702c13080ced37ca2` |
+| 583, 591, 595, 603, 611, 615, 623, 634, 645, 656, 660, 671, 675, 686, 690 | `cd14d4e14b90d982843957b8c875df5f3f2d8e89176a68a36e92f3f01d864c3f` |
+| 584, 592, 600, 604, 612, 620, 624, 635, 646, 657, 661, 672, 676, 687, 695 | `8d2fc6dd9f0088b2dcc5e8c9e2bab5f19a0ee56e5b8e92203d0f1a54df800e34` |
+| 585, 593, 601, 605, 613, 621, 625, 643, 647, 658, 662, 673, 684, 688 | `06bc38a7433eb288e7f910912e106d9ad988a756d8c88d191dbb42af421c0e58` |
+| 642, 694, 696, 697 | `cc0e491471c3f6be5756b3af66c96836822b71a0f447385235b1f221c7f6d273` |
+| 698 | `53b51bf45b92175e9faf2428369d758061ed8807292c391b490a1ad6b8a688e4` |
+| 702, 809, 814, 822, 824, 827 | `96cd97e00159010cd3149f305c929503e5ca313aedac599d994e72ef2effafcf` |
+| 719–731, 734–747 | `55e5a3ffa46ed6ef8bb5bb5139547e3c31f254d11654a95c2adce31c20693421` |
+
 ### Checkpoint
 
-**1,391 litek8s candidates, 70 active reviews, 0 exclusions awaiting confirmation and 0 unclassified cases.**
-Of 643 campaign passes, 113 overlap the 861 credited
+**1,460 litek8s candidates, 1 active review, 0 exclusions awaiting confirmation and 0 unclassified cases.**
+Of 712 campaign passes, 113 overlap the 861 credited
 [historical passes](../../compat/NONCONFORMANCE.md). Of the original
-1,777 cases, 424 have new passes and 1,353 have scope decisions.
+1,777 cases, 493 have new passes and 1,284 have scope decisions.
 These figures span revisions. No full sweep ran.
 
 | Original backlog | Cases |
 | --- | ---: |
-| New passes | 424 |
+| New passes | 493 |
 | Missing fixture or platform | 697 |
-| Unsupported capability | 321 |
+| Unsupported capability | 252 |
 | Excluded combination | 168 |
 | Optional feature disabled by default | 89 |
 | Missing component | 63 |
 | Legacy, unconditional skip or removed API | 15 |
 | **Total** | **1,777** |
 
-Of the 1,353 scope decisions, 1,283 remain confirmed. The 70 active
-capability cases include the 69 Pod resizes and
-[1011](#device-cleanup-under-partial-failure). Keep 1011 visible
-until an independent reservation survives force-deletion.
+Of the 1,284 scope decisions, 1,283 remain confirmed. Only
+[1011](#device-cleanup-under-partial-failure) remains active until
+an independent reservation survives force-deletion.
 
-The focused follow-up since `b8cc0401` added 17 candidates, one
+The earlier focused follow-up since `b8cc0401` added 17 candidates, one
 bundled and 16 extended. On `b4085e4b` the locked build and all 350
 selected Rust checks passed together. The historical counts matched
 all 159 cached reports. These checks do not certify the release build.
 
 | Route | With a pass | Without a pass | Total |
 | --- | ---: | ---: | ---: |
-| Bundled | 1,064 | 117 | 1,181 |
+| Bundled | 1,133 | 48 | 1,181 |
 | Extended | 327 | 38 | 365 |
-| Planned subtotal | 1,391 | 155 | 1,546 |
+| Planned subtotal | 1,460 | 86 | 1,546 |
 | Review | 0 | 1,198 | 1,198 |
 
-Of 1,219 reopened cases, 44 have new passes (1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones).
+Of 1,219 reopened cases, 113 have new passes (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones).
 One of 31 P0 failures remains under review. All 23 previously open B18
 cases have verified bundled passes on `300eaf6d`.
 

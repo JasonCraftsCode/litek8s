@@ -440,8 +440,10 @@ class RegressionReview(unittest.TestCase):
         self.assertEqual({r["id"] for r in budgets}, guaranteed | burstable | set(range(694, 699)))
         for r in budgets:
             self.assertEqual(r["prior_scope"], "capability")
-            self.assertEqual(r["review_state"], "credited" if r["pass_revision"] else "active")
-            self.assertEqual(r["state"], "candidate" if r["pass_revision"] else "capability")
+            self.assertEqual(r["review_state"], "credited")
+            self.assertEqual(r["state"], "candidate")
+            self.assertEqual(r["pass_revision"], "7b2abb3b")
+            self.assertEqual(r["pass_config"], "B")
             self.assertIn("InPlacePodLevelResourcesVerticalScaling", r["spec"])
             self.assertEqual(r["ci_passed"], 23)
             self.assertEqual(r["assessed"], "failed")

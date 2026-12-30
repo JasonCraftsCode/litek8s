@@ -6656,31 +6656,87 @@ sin atribuirlos a las revisiones exactas. SHA-256 del resumen
 | 702, 809, 814, 822, 824, 827 | `749dcb183da97dfb3fe15ce42a436147e1bbee4925fb43a1d335db7d17f63923` | `2955fd13bed96fa7474abe580175809ec8a07c3ad87858047c0a51cf8430ebb4` |
 | 719–731, 734–747 | `3cedec83c23c3c59c94f7b5bb9738820121475a7fc8ab67e59285ca382abe75a` | `35ef3253df761966e6d4e449f8122076a76b73e67200d48735711790d59d4eb5` |
 
+#### Verificación del ajuste del Pod en `7b2abb3b`
+
+**69 éxitos nuevos y 33 controles correctos, sin fallos, omisiones ni
+reintentos.** La batería original de Kubernetes v1.37.3 se ejecutó con
+semilla 137003 y un proceso por entorno. Los siete informes de ajuste
+cubren el inventario exacto una sola vez (B20, B21 y B22 aportan 17, 31
+y 21). Los dos últimos repiten éxitos anteriores. Se conservan los
+fallos originales y las muestras de la CI en el catálogo y el historial.
+
+El anfitrión Fedora amd64 compiló un archivo temporal. Las fuentes del
+producto y los archivos de compilación coincidieron con `7b2abb3b` antes
+y después de compilar en modo release. Otros archivos de la campaña en
+ese archivo procedían de una revisión anterior. En nueve clústeres KVM
+aislados con nueve máquinas de pruebas, los 27 nodos Ready usaban Ubuntu
+24.04.5 amd64, crun 1.14.1, WireGuard, controladores de CPU y memoria de
+cgroup v2 delegados con escritura y sin intercambio. Cada nodo tenía
+1 vCPU, 512 MiB de RAM y discos de sistema y datos de 8 GiB cada uno.
+Se podían asignar 1000m y 446906368–446910464 bytes de memoria. Las 81
+comprobaciones de nodos verificaron los binarios en ejecución y la
+estabilidad de los PID del servidor. Pasaron la selección JUnit exacta,
+los controles en vivo, los códigos de salida, el vaciado y la limpieza.
+Se liberaron los 99 puertos. No quedaron máquinas, discos superpuestos,
+túneles ni kubeconfigs de prueba. No hubo indicios de OOM.
+
+| Caso y UID del Pod | Cgroups observados del padre y los hijos |
+| --- | --- |
+| 580 · `4332e0ca-dc2d-475f-9d46-d9cfd72af699` | Las cuotas del padre, la aplicación y el contenedor de inicio reiniciable pasaron de 8000 a 8500 y a 8000 con período 100000 y peso 4. Cada hijo se reinició una vez por cambio. |
+| 630 · `5a33a8b7-2de1-4427-9019-232b29f167cb` | Mismas cuotas y peso sin reinicios. |
+| 642 · `acb309c2-1986-4674-a599-f6ff89f29e1e` | La cuota del padre cambió de 9000 a 9500 y a 9000 y la memoria de 105 a 110 y a 105 MiB. El hijo conservó la cuota 3000 y 45 MiB sin reiniciarse. |
+| 698 · `61746375-f719-41bc-971a-e0e611b7d10d` | Ambos límites de memoria bajaron de 35 a 30 MiB. La asignación de 10 KiB de la generación 3 era inferior a los 1998848 bytes en uso. Ambos límites siguieron en 30 MiB hasta recuperar 35 MiB en la generación 4. |
+
+En 698 el nodo informó de `PodResizeInProgress=True` con motivo `Error`
+y emitió `ResizeError`. Al recuperarse emitió `ResizeCompleted`. El
+contenedor conservó el ID `crun://eca8c2df848c2b5ff0658d6485be5126`
+sin reinicios. Estas ejecuciones cubren crun integrado. Los CRI externos
+y las microVM con presupuesto fijo quedan fuera de la ruta verificada.
+
+| Artefacto verificado | Huella |
+| --- | --- |
+| Árbol Git de `src` | `d5c2ea409e0a6a1288bc32e1f4775cb737761c0c` |
+| Archivos de compilación SHA-256 | `140cb327281d088523c84e08edbd1531fa18e1298fa48dd53691b91ba8d473fc` |
+| Servidor SHA-256 | `1a4a95fca2c38c48b0fb906d15db88e5fd57b9f50da8623233586b2a3278a77b` |
+| Shim SHA-256 | `e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4` |
+| Fedora `/var/tmp/lk-plrfinal.4TbBoW6g/FINAL.sha256` SHA-256 | `d54912431f210c975a38ec00ae32b8d47af373617deabe4a67a7573583940b0f` |
+
+| Casos | SHA-256 del informe original |
+| --- | --- |
+| 580, 581, 630, 631, 632 | `84cedf2e2377b3f31234cb2da4b6fadd965bd4214dac42d19b2145f1d184df32` |
+| 582, 590, 594, 602, 610, 614, 622, 633, 644, 648, 659, 670, 674, 685, 689 | `cdb33c2a6d1bebbf50d34fd4d7d135287ea820cb1c0f8d1702c13080ced37ca2` |
+| 583, 591, 595, 603, 611, 615, 623, 634, 645, 656, 660, 671, 675, 686, 690 | `cd14d4e14b90d982843957b8c875df5f3f2d8e89176a68a36e92f3f01d864c3f` |
+| 584, 592, 600, 604, 612, 620, 624, 635, 646, 657, 661, 672, 676, 687, 695 | `8d2fc6dd9f0088b2dcc5e8c9e2bab5f19a0ee56e5b8e92203d0f1a54df800e34` |
+| 585, 593, 601, 605, 613, 621, 625, 643, 647, 658, 662, 673, 684, 688 | `06bc38a7433eb288e7f910912e106d9ad988a756d8c88d191dbb42af421c0e58` |
+| 642, 694, 696, 697 | `cc0e491471c3f6be5756b3af66c96836822b71a0f447385235b1f221c7f6d273` |
+| 698 | `53b51bf45b92175e9faf2428369d758061ed8807292c391b490a1ad6b8a688e4` |
+| 702, 809, 814, 822, 824, 827 | `96cd97e00159010cd3149f305c929503e5ca313aedac599d994e72ef2effafcf` |
+| 719–731, 734–747 | `55e5a3ffa46ed6ef8bb5bb5139547e3c31f254d11654a95c2adce31c20693421` |
+
 ### Punto de control
 
-**1.391 candidatos de litek8s, 70 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos sin clasificar.**
-De los 643 éxitos de la campaña, 113 coinciden con los 861
+**1.460 candidatos de litek8s, 1 revisión activa, 0 exclusiones pendientes de confirmación y 0 casos sin clasificar.**
+De los 712 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
-casos iniciales, 424 tienen éxitos nuevos y 1.353 una decisión de alcance.
+casos iniciales, 493 tienen éxitos nuevos y 1.284 una decisión de alcance.
 Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 
 | Casos pendientes al inicio | Casos |
 | --- | ---: |
-| Éxitos nuevos | 424 |
+| Éxitos nuevos | 493 |
 | Falta el entorno o la plataforma | 697 |
-| Capacidad no admitida | 321 |
+| Capacidad no admitida | 252 |
 | Combinación excluida | 168 |
 | Función opcional desactivada de forma predeterminada | 89 |
 | Falta un componente | 63 |
 | Legado, omisión incondicional o API retirada | 15 |
 | **Total** | **1.777** |
 
-De las 1.353 decisiones de alcance, 1.283 siguen confirmadas. Los 70
-casos activos de capacidad incluyen los 69 ajustes del Pod y el
-[1011](#limpieza-de-dispositivos-ante-fallos-parciales). Mantener visible
-el 1011 hasta que una reserva independiente sobreviva a la eliminación forzada.
+De las 1.284 decisiones de alcance, 1.283 siguen confirmadas. Solo queda
+activo el [1011](#limpieza-de-dispositivos-ante-fallos-parciales) hasta que
+una reserva independiente sobreviva a la eliminación forzada.
 
-El seguimiento desde `b8cc0401` añadió 17 candidatos, uno integrado
+El seguimiento anterior desde `b8cc0401` añadió 17 candidatos, uno integrado
 y 16 ampliados. En `b4085e4b` pasaron la compilación con dependencias
 fijadas y los 350 controles de Rust seleccionados en conjunto. Los
 recuentos históricos coincidieron con los 159 informes archivados.
@@ -6688,12 +6744,12 @@ Estas comprobaciones no certifican la versión final.
 
 | Ruta | Con éxito | Sin éxito | Total |
 | --- | ---: | ---: | ---: |
-| Integrada | 1.064 | 117 | 1.181 |
+| Integrada | 1.133 | 48 | 1.181 |
 | Ampliada | 327 | 38 | 365 |
-| Subtotal planificado | 1.391 | 155 | 1.546 |
+| Subtotal planificado | 1.460 | 86 | 1.546 |
 | Revisión | 0 | 1.198 | 1.198 |
 
-De los 1.219 casos reabiertos, 44 tienen nuevos éxitos (1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones).
+De los 1.219 casos reabiertos, 113 tienen nuevos éxitos (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones).
 Sigue en revisión uno de los 31 fallos P0. Los 23 casos B18 previamente
 abiertos cuentan con éxitos integrados verificados en `300eaf6d`.
 
