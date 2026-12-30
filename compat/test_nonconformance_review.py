@@ -260,7 +260,9 @@ class RegressionReview(unittest.TestCase):
     def test_snapshot_metrics_require_clean_mock_reclaim(self):
         rows = review.review()
         for i in (1221, 1222):
-            self.assertEqual(rows[i]["state"], "fixture")
+            self.assertEqual(rows[i]["state"], "candidate")
+            self.assertEqual(rows[i]["pass_revision"], "f1813c21")
+            self.assertEqual(rows[i]["pass_config"], "E-mock-snapshot")
             self.assertEqual(rows[i]["assessed"], "skipped")
             self.assertIn("stock v1.37.3", rows[i]["reason"])
             self.assertIn("Released PVs", rows[i]["reason"])

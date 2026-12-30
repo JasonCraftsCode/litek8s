@@ -6077,23 +6077,51 @@ This covers initial placement. Eviction in 991 remains excluded.
 The run predates the [cleanup changes](#device-cleanup-under-partial-failure).
 Report SHA-256 `6de5f463db85ea28077d6b3b897e6a4bde442e6eb837a23ce00d31af28654b4d`.
 
+### Snapshot metrics with guarded reclaim
+
+Cases 1221 and 1222 passed together on `f1813c21` with E-mock-snapshot,
+crun, three fresh Fedora KVM guests, seed 137003 and one worker.
+All 159 archived entries per case were unspecified. Both pins create
+[the source PVC](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_snapshot.go#L349-L382)
+outside [mock cleanup](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/base.go#L242-L253).
+Earlier runs on stock Kubernetes and litek8s left two Released PVs.
+
+Use the E27 snapshot APIs and controller v8.2.0. Start the observer before
+Ginkgo in an empty disposable cluster. Match the new namespace UID,
+driver, `snapshot-test-pvc` UID, bound PV claimRef and handle, class,
+snapshot and content UIDs. Require the matching snapshot and content
+to be ready, source protection released and no live consumer. Delete
+only that PVC with UID and resourceVersion preconditions. Stop on any
+mismatch. Never change finalizers, metrics or driver lifetime.
+
+Source deletion followed readiness by 26 and 27 ms. Both DeleteVolume
+calls succeeded and both PVs disappeared before teardown. Pre-provisioning
+reused the original snapshot handle. Successful CreateSnapshot,
+CreateSnapshotAndReady and DeleteSnapshot each increased by one per
+driver. Live checks, strict JUnit and inventory drain passed. Use the
+1224 class guard if needed. The initial fixture check and group exited
+1 for two stale sockets. Guarded removal after ownership and listener
+checks restored baseline. The final fixture check, all three unchanged
+guest checks and teardown exited 0. Require those checks for credit.
+Report SHA-256 `a24abf9e3b19bf7daab47629d4847651cd9c1c5dce4a8f3dec40d8b79c206406`.
+
 ### Checkpoint
 
-**1,381 litek8s candidates, 11 active reviews, 0 exclusions awaiting confirmation and 0 open cases.**
-Of 633 campaign passes, 113 overlap the 861 credited
+**1,383 litek8s candidates, 9 active reviews, 0 exclusions awaiting confirmation and 0 open cases.**
+Of 635 campaign passes, 113 overlap the 861 credited
 [historical passes](../../compat/NONCONFORMANCE.md). Of the original
-1,777 cases, 414 have new passes and 1,363 have scope decisions.
+1,777 cases, 416 have new passes and 1,361 have scope decisions.
 These figures span revisions. No full sweep ran.
 
 | Route | With a pass | Without a pass | Total |
 | --- | ---: | ---: | ---: |
 | Bundled | 1,064 | 124 | 1,188 |
-| Extended | 317 | 41 | 358 |
-| Planned subtotal | 1,381 | 165 | 1,546 |
+| Extended | 319 | 39 | 358 |
+| Planned subtotal | 1,383 | 163 | 1,546 |
 | Review | 0 | 1,198 | 1,198 |
 
-Of 1,219 reopened cases, 34 have new passes (1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 10 E-proxy-137).
+Of 1,219 reopened cases, 36 have new passes (1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 10 E-proxy-137).
 One of 31 P0 failures remains under review. All 23 previously open B18
 cases have verified bundled passes on `300eaf6d`.
 
-**Next batch.** Check snapshot cleanup in 1221 and 1222. Repeat 1192 and 1193 on the release build.
+**Next batch.** Verify external IP and proxy recovery in 439 and 99. Repeat 1192 and 1193 on the release build.

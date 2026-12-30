@@ -6496,23 +6496,54 @@ el desmontaje. Esto cubre la asignación inicial. El desalojo de 991
 sigue excluido. La ejecución precede a los [cambios de limpieza](#limpieza-de-dispositivos-ante-fallos-parciales).
 SHA-256 del informe `6de5f463db85ea28077d6b3b897e6a4bde442e6eb837a23ce00d31af28654b4d`.
 
+### Métricas de instantáneas con recuperación controlada
+
+Los casos 1221 y 1222 pasaron juntos en `f1813c21` con E-mock-snapshot,
+crun, tres máquinas KVM nuevas de Fedora, semilla 137003 y un trabajador.
+Las 159 entradas históricas de cada caso carecían de resultado. Ambas
+versiones crean [el PVC de origen](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_snapshot.go#L349-L382)
+fuera de [la limpieza del simulador](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/base.go#L242-L253).
+Las pruebas anteriores en Kubernetes y litek8s dejaron dos PV en Released.
+
+Usar las API de instantáneas y el controlador v8.2.0 de E27. Iniciar el
+observador antes de Ginkgo en un clúster desechable vacío. Comprobar
+el UID del espacio de nombres nuevo, el controlador, el UID de
+`snapshot-test-pvc`, la referencia y el identificador del PV vinculado
+y los UID de clase, instantánea y contenido. Exigir instantánea y
+contenido listos, protección de origen retirada y ausencia de consumidores
+activos. Eliminar solo ese PVC con precondiciones de UID y resourceVersion.
+Detenerse ante cualquier diferencia. Conservar los finalizadores, las
+métricas y el ciclo de vida del controlador.
+
+La eliminación comenzó 26 y 27 ms después de estar listas. Ambas llamadas
+DeleteVolume tuvieron éxito y los PV desaparecieron antes del desmontaje.
+El aprovisionamiento previo reutilizó el identificador original. Los éxitos
+de CreateSnapshot, CreateSnapshotAndReady y DeleteSnapshot aumentaron
+en uno por controlador. Pasaron los controles en vivo, JUnit estricto y el
+vaciado del inventario. Aplicar las condiciones de 1224 para la clase si
+procede. El control inicial y el grupo salieron con 1 por dos sockets
+obsoletos. Su retirada tras verificar propietario y ausencia de escuchas
+restauró el inventario. El control final, las tres comprobaciones originales
+de las máquinas y el desmontaje salieron con 0. Exigir esos controles.
+SHA-256 del informe `a24abf9e3b19bf7daab47629d4847651cd9c1c5dce4a8f3dec40d8b79c206406`.
+
 ### Punto de control
 
-**1.381 candidatos de litek8s, 11 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos abiertos.**
-De los 633 éxitos de la campaña, 113 coinciden con los 861
+**1.383 candidatos de litek8s, 9 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos abiertos.**
+De los 635 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
-casos iniciales, 414 tienen éxitos nuevos y 1.363 una decisión de alcance.
+casos iniciales, 416 tienen éxitos nuevos y 1.361 una decisión de alcance.
 Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 
 | Ruta | Con éxito | Sin éxito | Total |
 | --- | ---: | ---: | ---: |
 | Integrada | 1.064 | 124 | 1.188 |
-| Ampliada | 317 | 41 | 358 |
-| Subtotal planificado | 1.381 | 165 | 1.546 |
+| Ampliada | 319 | 39 | 358 |
+| Subtotal planificado | 1.383 | 163 | 1.546 |
 | Revisión | 0 | 1.198 | 1.198 |
 
-De los 1.219 casos reabiertos, 34 tienen nuevos éxitos (1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 10 E-proxy-137).
+De los 1.219 casos reabiertos, 36 tienen nuevos éxitos (1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 10 E-proxy-137).
 Sigue en revisión uno de los 31 fallos P0. Los 23 casos B18 previamente
 abiertos cuentan con éxitos integrados verificados en `300eaf6d`.
 
-**Siguiente lote.** Comprobar la limpieza de instantáneas en 1221 y 1222. Repetir 1192 y 1193 en la compilación final.
+**Siguiente lote.** Verificar la IP externa y la recuperación del proxy en 439 y 99. Repetir 1192 y 1193 en la compilación final.
