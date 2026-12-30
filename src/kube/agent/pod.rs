@@ -2615,7 +2615,11 @@ impl<R: PodRuntime> Worker<R> {
                     let grouped = !self.microvm && matches!(self.agent.runtime().scheme(), "crun" | "containerd")
                         && volume.starts_with("litek8s-ed-")
                         && self.pod.pointer("/spec/securityContext/fsGroup").and_then(Value::as_u64).is_some();
-                    if !grouped && !read_only && (*is_fresh || (!self.microvm && claim.is_none())) {
+                    if grouped {
+                        // CRI rechecks fresh volumes at container start. A second
+                        // chmod 0777 would clear the setgid bit set by fsGroup.
+                        *is_fresh = false;
+                    } else if !read_only && (*is_fresh || (!self.microvm && claim.is_none())) {
                         fresh.push((target, volume.clone()));
                     }
                 }
