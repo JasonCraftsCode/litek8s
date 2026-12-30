@@ -6407,27 +6407,62 @@ to see `/sys/fs/selinux/enforce`. The guest's installed policy grants
 of that kernel file. Exposing selinuxfs alone would not enable the assertion.
 Keep the independent denial evidence separate.
 
+### Authenticated SELinux controller metrics
+
+**85 of 88 verified.** On six disposable Fedora 45 amd64 guests with
+enforcement active, 1150–1158 and 1168–1169 passed the original serial
+tests and `--check-live`. Each guest ran a single crun 1.29.1 worker.
+The release binary matched the earlier `c7f0c665` build. The final two
+cases used `--selinux-mount-rwop-only`.
+
+The pinned grabber discovers a controller Pod by name and checks its logs.
+For E-SEL-metrics, pair the real CSI mount fixture with the
+[discovery tunnel](../../compat/fixtures/spec13a-controller-metrics.yaml).
+Build [the Go helper](../../bench/csi-expansion-proxy/cmd/metrics-tunnel/main.go)
+statically, put it in a private scratch image and supply the guest's
+private API address. The Pod forwards loopback port 10257 to the integrated
+API on 6443. The original client authenticates over end-to-end TLS. The
+tunnel cannot generate a metric or change an HTTP status. Keep it confined
+to the disposable fixture and remove it after the run.
+
+All eleven cases had a successful stock port-forward and authenticated
+`GET /metrics` (HTTP 200), traffic in both directions, both gauge label
+directions, reciprocal events and the expected worker counter. No controller
+assertion was skipped. Repeat 1154 captured the transient gauge missed by
+the first observer. Only the repeat earns credit. The
+[separate controls](../../compat/nonconformance-selinux-controls-v1.37.3.csv)
+retain the earlier direct observations, initial 1154 and four successful
+local-device repeats on `1d60f679`. Case 1137 keeps its original credit.
+
+The Fedora report is `/var/tmp/lk-kcm.UuXl1vsB/report.md`. All 416
+checksums verified. The SHA-256 of `evidence/index.json` is
+`fa5d34b6ea97432f23153a8565770adee1343ef22e6fb848af3c19c35ccabefc`.
+Transient socket setup denials recovered under the existing policy.
+The six guests and the local storage guest were destroyed. The default
+Rust suite passed 2,050 tests with five existing ignored tests. The 99
+compatibility tests and the Go tunnel and mock-mount race tests passed.
+
 ### Checkpoint
 
-**1,534 litek8s candidates, 15 active reviews, 0 exclusions awaiting confirmation and 0 unclassified cases.**
-Of 786 campaign passes, 113 overlap the 861 credited
+**1,545 litek8s candidates, 4 active reviews, 0 exclusions awaiting confirmation and 0 unclassified cases.**
+Of 797 campaign passes, 113 overlap the 861 credited
 [historical passes](../../compat/NONCONFORMANCE.md). Of the original
-1,777 cases, 567 have new passes and 1,210 have scope decisions.
+1,777 cases, 578 have new passes and 1,199 have scope decisions.
 These figures span revisions. No full sweep ran.
 
 | Original backlog | Cases |
 | --- | ---: |
-| New passes | 567 |
+| New passes | 578 |
 | Missing fixture or platform | 639 |
 | Unsupported capability | 251 |
 | Excluded combination | 168 |
 | Optional feature disabled by default | 89 |
-| Missing component | 48 |
+| Missing component | 37 |
 | Legacy, unconditional skip or removed API | 15 |
 | **Total** | **1,777** |
 
-Of the 1,210 scope decisions, 1,195 remain confirmed. The 14 SELinux
-cases (924–926, 1150–1158, 1168 and 1169) remain active alongside
+Of the 1,199 scope decisions, 1,195 remain confirmed. The three SELinux
+cases (924–926) remain active alongside
 [1011](#device-cleanup-under-partial-failure), pending an independent
 reservation that survives force-deletion.
 
@@ -6439,11 +6474,11 @@ all 159 cached reports. These checks do not certify the release build.
 | Route | With a pass | Without a pass | Total |
 | --- | ---: | ---: | ---: |
 | Bundled | 1,133 | 48 | 1,181 |
-| Extended | 401 | 23 | 424 |
-| Planned subtotal | 1,534 | 71 | 1,605 |
-| Review | 0 | 1,139 | 1,139 |
+| Extended | 412 | 23 | 435 |
+| Planned subtotal | 1,545 | 71 | 1,616 |
+| Review | 0 | 1,128 | 1,128 |
 
-Of 1,219 reopened cases, 187 have new passes (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones, 29 E-SEL, 1 E-CSI-CRI, 4 E-CSI-restart, 28 E-local-restart, 8 E-NFS-restart, 4 E-iSCSI-restart).
+Of 1,219 reopened cases, 198 have new passes (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones, 29 E-SEL, 1 E-CSI-CRI, 4 E-CSI-restart, 28 E-local-restart, 8 E-NFS-restart, 4 E-iSCSI-restart, 11 E-SEL-metrics).
 Four of 31 P0 failures remain under review. All 23 previously open B18
 cases have verified bundled passes on `300eaf6d`.
 

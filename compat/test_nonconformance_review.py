@@ -36,7 +36,7 @@ class RegressionReview(unittest.TestCase):
                     for i in range(4)}
         targets = {924, 925, 926, *range(1135, 1176), 1306, *restarts} - {1137}
         self.assertEqual(len(targets), 88)
-        outstanding = {924, 925, 926, *range(1150, 1159), 1168, 1169}
+        outstanding = {924, 925, 926}
         self.assertEqual({i for i in targets if str(i) in active}, outstanding)
         rows = review.review()
         queue = review.revisit(review.read("revisit"), rows)
@@ -46,12 +46,21 @@ class RegressionReview(unittest.TestCase):
         evidence = {int(r["id"]): r for r in live}
         self.assertEqual(len(live), len(evidence))
         self.assertEqual({i for i, r in evidence.items() if r["verification"] == "conditional"}, {924, 925, 926})
-        self.assertEqual({i for i, r in evidence.items() if r["verification"] == "native-gauge"},
-                         {*range(1150, 1159), 1168, 1169})
+        controls = review.read("selinux-controls")
+        gauges = {*range(1150, 1159), 1168, 1169}
+        self.assertEqual({int(r["id"]) for r in controls if r["verification"] == "native-gauge"}, gauges)
+        self.assertEqual({int(r["id"]) for r in controls if r["verification"] == "repeat"}, set(range(2050, 2054)))
+        self.assertEqual({int(r["id"]) for r in controls if r["verification"] == "initial-observation"}, {1154})
+        self.assertEqual(len(controls), 16)
+        for control in controls:
+            self.assertNotEqual(control["junit_sha256"], evidence[int(control["id"])]["junit_sha256"])
+        for i in gauges:
+            self.assertEqual(rows[i]["pass_config"], "E-SEL-metrics")
+        self.assertEqual({r["prior_scope"] for r in reopened if r["id"] in gauges}, {"component"})
         self.assertEqual({i for i, r in evidence.items() if r["verification"] == "control"}, {1137})
         self.assertEqual({i for i, r in evidence.items() if r["verification"] == "credited"}, targets - outstanding)
         self.assertEqual(len(live), 89)
-        for result in live:
+        for result in live + controls:
             self.assertRegex(result["junit_sha256"], r"^[0-9a-f]{64}$")
         for r in reopened:
             if r["id"] in outstanding:
@@ -437,12 +446,12 @@ class RegressionReview(unittest.TestCase):
 
     def test_node_prerequisites_preserve_outcomes_and_negative_controls(self):
         rows = review.review()
-        for i in (429, 549, 553, 559, 911, 912, 932, 1078, 1083, 1150):
+        for i in (429, 549, 553, 559, 911, 912, 932, 1078, 1083):
             self.assertEqual(rows[i]["state"], "component")
         self.assertEqual(rows[559]["ci_passed"], 44)
         self.assertEqual(rows[559]["assessed"], "failed")
         self.assertEqual(rows[924]["state"], "fixture")
-        for i in (1136, 1331):
+        for i in (1136, 1150, 1331):
             self.assertEqual(rows[i]["state"], "candidate")
         self.assertEqual(rows[1331]["assessed"], "skipped")
         self.assertEqual(rows[1136]["assessed"], "failed")

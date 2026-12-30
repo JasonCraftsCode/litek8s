@@ -6846,27 +6846,66 @@ lea archivos de ese tipo, como este archivo del kernel. Exponer selinuxfs
 no bastaría para activar la comprobación. La evidencia independiente de
 denegación se mantiene aparte.
 
+### Métricas autenticadas del controlador SELinux
+
+**85 de 88 verificados.** En seis invitados desechables Fedora 45 amd64 en
+modo obligatorio, los casos 1150–1158 y 1168–1169 pasaron las pruebas
+originales en serie y `--check-live`. Cada invitado tenía un nodo con crun
+1.29.1. El binario de publicación coincidió con la compilación anterior de
+`c7f0c665`. Los dos últimos casos usaron `--selinux-mount-rwop-only`.
+
+El recolector original localiza un Pod de controlador por nombre y comprueba
+sus registros. Para E-SEL-metrics combina los montajes CSI reales con el
+[túnel de descubrimiento](../../../compat/fixtures/spec13a-controller-metrics.yaml).
+Compila [el programa Go](../../../bench/csi-expansion-proxy/cmd/metrics-tunnel/main.go)
+de forma estática, inclúyelo en una imagen privada basada en scratch e
+indica la dirección privada de la API del invitado. El Pod reenvía el puerto
+local 10257 a la API integrada en 6443. El cliente original se autentica por
+TLS de extremo a extremo. El túnel no genera métricas ni cambia el estado
+HTTP. Limita su uso al entorno desechable y elimínalo al terminar.
+
+Los once casos registraron un reenvío correcto del cliente original,
+`GET /metrics` autenticado (HTTP 200), tráfico en ambos sentidos, las dos
+direcciones de las etiquetas de la métrica, eventos recíprocos y el contador
+esperado del nodo. Se ejecutaron todas las comprobaciones del controlador.
+La repetición de 1154 captó la métrica transitoria que el primer observador
+no vio. Solo se acredita la repetición. Los
+[controles separados](../../../compat/nonconformance-selinux-controls-v1.37.3.csv)
+conservan las observaciones directas anteriores, el primer 1154 y las
+cuatro repeticiones correctas de dispositivos locales en `1d60f679`.
+El caso 1137 conserva su crédito original.
+
+El informe de Fedora está en `/var/tmp/lk-kcm.UuXl1vsB/report.md`. Se
+verificaron las 416 sumas. El SHA-256 de `evidence/index.json` es
+`fa5d34b6ea97432f23153a8565770adee1343ef22e6fb848af3c19c35ccabefc`.
+Las denegaciones transitorias al preparar los sockets se resolvieron con
+la política existente. Se destruyeron los seis invitados y el invitado
+local de almacenamiento. La batería predeterminada de Rust superó 2050
+pruebas con cinco omisiones preexistentes. Pasaron las 99 pruebas de
+compatibilidad y las pruebas de Go con detección de carreras del túnel
+y del programa de montaje simulado.
+
 ### Punto de control
 
-**1.534 candidatos de litek8s, 15 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos sin clasificar.**
-De los 786 éxitos de la campaña, 113 coinciden con los 861
+**1.545 candidatos de litek8s, 4 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos sin clasificar.**
+De los 797 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
-casos iniciales, 567 tienen éxitos nuevos y 1.210 una decisión de alcance.
+casos iniciales, 578 tienen éxitos nuevos y 1.199 una decisión de alcance.
 Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 
 | Casos pendientes al inicio | Casos |
 | --- | ---: |
-| Éxitos nuevos | 567 |
+| Éxitos nuevos | 578 |
 | Falta el entorno o la plataforma | 639 |
 | Capacidad no admitida | 251 |
 | Combinación excluida | 168 |
 | Función opcional desactivada de forma predeterminada | 89 |
-| Falta un componente | 48 |
+| Falta un componente | 37 |
 | Legado, omisión incondicional o API retirada | 15 |
 | **Total** | **1.777** |
 
-De las 1.210 decisiones de alcance, 1.195 siguen confirmadas. Quedan
-activos los 14 casos de SELinux (924–926, 1150–1158, 1168 y 1169) y el
+De las 1.199 decisiones de alcance, 1.195 siguen confirmadas. Quedan
+activos los tres casos de SELinux (924–926) y el
 [1011](#limpieza-de-dispositivos-ante-fallos-parciales), pendiente de que
 una reserva independiente sobreviva a la eliminación forzada.
 
@@ -6879,11 +6918,11 @@ Estas comprobaciones no certifican la versión final.
 | Ruta | Con éxito | Sin éxito | Total |
 | --- | ---: | ---: | ---: |
 | Integrada | 1.133 | 48 | 1.181 |
-| Ampliada | 401 | 23 | 424 |
-| Subtotal planificado | 1.534 | 71 | 1.605 |
-| Revisión | 0 | 1.139 | 1.139 |
+| Ampliada | 412 | 23 | 435 |
+| Subtotal planificado | 1.545 | 71 | 1.616 |
+| Revisión | 0 | 1.128 | 1.128 |
 
-De los 1.219 casos reabiertos, 187 tienen nuevos éxitos (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones, 29 E-SEL, 1 E-CSI-CRI, 4 E-CSI-restart, 28 E-local-restart, 8 E-NFS-restart, 4 E-iSCSI-restart).
+De los 1.219 casos reabiertos, 198 tienen nuevos éxitos (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones, 29 E-SEL, 1 E-CSI-CRI, 4 E-CSI-restart, 28 E-local-restart, 8 E-NFS-restart, 4 E-iSCSI-restart, 11 E-SEL-metrics).
 Siguen en revisión cuatro de los 31 fallos P0. Los 23 casos B18 previamente
 abiertos cuentan con éxitos integrados verificados en `300eaf6d`.
 
