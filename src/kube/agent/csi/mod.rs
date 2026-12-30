@@ -555,6 +555,7 @@ impl NodeVolumes {
             // Sweep the pod's bind targets even after an interrupted start.
             subpath::cleanup(&self.subpath_dir(uid))?;
         }
+        let mut unstage_error = None;
         for target in targets {
             let index = journal
                 .iter()
@@ -648,7 +649,7 @@ impl NodeVolumes {
                         "unexpected CSI stage path in journal"
                     );
                 }
-                let _: wire::Empty = rpc(
+                if let Err(error) = rpc::<wire::Empty>(
                     &driver.client,
                     "/csi.v1.Node/NodeUnstageVolume",
                     wire::Unmount {
@@ -656,7 +657,13 @@ impl NodeVolumes {
                         path: mount.staging.clone(),
                     },
                 )
-                .await?;
+                .await
+                {
+                    // Unpublish is durable. Retain this stage for retry while
+                    // allowing the Pod's other volumes to finish cleanup.
+                    unstage_error.get_or_insert(error);
+                    continue;
+                }
                 ensure_unmounted_tree(Path::new(&mount.staging))?;
                 if block {
                     remove_block_path(Path::new(&mount.staging), std::fs::remove_dir)?;
@@ -667,7 +674,10 @@ impl NodeVolumes {
             journal.remove(index);
             self.save(&journal)?;
         }
-        Ok(())
+        match unstage_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     pub async fn orphans(&self, known: &HashSet<String>, active: impl Fn(&str) -> bool + Send) {

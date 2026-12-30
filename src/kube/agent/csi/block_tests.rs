@@ -14,6 +14,7 @@ use tokio::sync::mpsc;
 struct TestDriver {
     dir: tempfile::TempDir,
     stage_status: Arc<AtomicU32>,
+    next_unstage_status: Arc<AtomicU32>,
     single_publication: Arc<Mutex<Option<(String, String)>>>,
     calls: mpsc::UnboundedReceiver<(String, Bytes)>,
     task: tokio::task::JoinHandle<()>,
@@ -35,16 +36,20 @@ impl TestDriver {
         let existing = Arc::clone(&single_publication);
         let stage_status = Arc::new(AtomicU32::new(0));
         let stage = Arc::clone(&stage_status);
+        let next_unstage_status = Arc::new(AtomicU32::new(0));
+        let unstage = Arc::clone(&next_unstage_status);
         let task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let tx = tx.clone();
                 let existing = Arc::clone(&existing);
                 let stage = Arc::clone(&stage);
+                let unstage = Arc::clone(&unstage);
                 tokio::spawn(async move {
                     let service = service_fn(|request: Request<Incoming>| {
                         let tx = tx.clone();
                         let existing = Arc::clone(&existing);
                         let stage = Arc::clone(&stage);
+                        let unstage = Arc::clone(&unstage);
                         async move {
                             let method = request.uri().path().rsplit('/').next().unwrap().to_owned();
                             let payload = request.into_body().collect().await.unwrap().to_bytes();
@@ -52,6 +57,9 @@ impl TestDriver {
                             let mut status = 0;
                             if method == "NodeStageVolume" {
                                 status = stage.load(Ordering::Relaxed);
+                            }
+                            if method == "NodeUnstageVolume" {
+                                status = unstage.swap(0, Ordering::Relaxed);
                             }
                             if method == "NodePublishVolume" {
                                 let request = wire::Publish::decode(payload.clone()).unwrap();
@@ -108,7 +116,7 @@ impl TestDriver {
                 });
             }
         });
-        Ok(Self { dir, stage_status, single_publication, calls, task })
+        Ok(Self { dir, stage_status, next_unstage_status, single_publication, calls, task })
     }
 
     fn open(&self) -> NodeVolumes {
@@ -297,6 +305,50 @@ async fn csi_stage_timeouts_allow_retry_and_cleanup_after_success() -> Result<()
     assert_eq!(driver.calls.try_recv()?.0, "NodeUnpublishVolume");
     assert_eq!(driver.calls.try_recv()?.0, "NodeUnstageVolume");
     assert!(driver.calls.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn csi_failed_unstage_does_not_strand_an_independent_volume() -> Result<()> {
+    for code in [3, 4] { // InvalidArgument and DeadlineExceeded
+        let mut driver = TestDriver::start()?;
+        let node = driver.open();
+        let pod = json!({"metadata":{"uid":"consumer"}});
+        for id in ["first", "second"] {
+            let pv = json!({"metadata":{"name":id,"uid":id},
+                "spec":{"csi":{"driver":"test.csi","volumeHandle":id}}});
+            let result = node.publish(&pod, &pv, &json!({}), false).await;
+            // The recorder leaves a directory in place of a real mount.
+            #[cfg(target_os = "linux")]
+            assert!(format!("{:#}", result.unwrap_err()).contains("CSI publish mount is missing"));
+            #[cfg(not(target_os = "linux"))]
+            result?;
+            assert_eq!(driver.calls.try_recv()?.0, "NodeStageVolume");
+            assert_eq!(driver.calls.try_recv()?.0, "NodePublishVolume");
+        }
+
+        driver.next_unstage_status.store(code, Ordering::Relaxed);
+        let error = node.cleanup_pod("consumer").await.unwrap_err();
+        assert_eq!(error.downcast_ref::<GrpcStatus>().unwrap().code, code);
+        let restarted = driver.open();
+        let pending = restarted.load()?;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, "first");
+        assert!(pending[0].unpublished);
+        for id in ["first", "second"] {
+            for method in ["NodeUnpublishVolume", "NodeUnstageVolume"] {
+                let (actual, data) = driver.calls.try_recv()?;
+                assert_eq!(actual, method);
+                assert_eq!(wire::Unmount::decode(data)?.id, id);
+            }
+        }
+        restarted.cleanup_pod("consumer").await?;
+        let (method, data) = driver.calls.try_recv()?;
+        assert_eq!(method, "NodeUnstageVolume");
+        assert_eq!(wire::Unmount::decode(data)?.id, "first");
+        assert!(driver.calls.is_empty());
+        NodeVolumes::verify_disabled(driver.dir.path())?;
+    }
     Ok(())
 }
 
