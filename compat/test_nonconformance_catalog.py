@@ -90,6 +90,17 @@ class DeploymentTests(unittest.TestCase):
                 self.assertIn("ReadWriteOncePod", row["setup_note"])
                 self.assertIn("SELinux", row["setup_note"])
 
+    def test_volume_user_overrides_require_an_opt_in_on_server_and_worker(self):
+        rows = self.query()
+        ids = {172, 179, 189, 1521, 1522, 1528, 1529, 2662, 2663, 2667, 2668, 2672, 2673, 2677, 2678}
+        self.assertEqual({i for i, row in rows.items() if "AtomicWriteVolumeUserFields" in row["spec"]}, ids)
+        for i in ids:
+            self.assertEqual(rows[i]["setup"], "feature", i)
+            self.assertIn("AtomicWriteVolumeUserFields", rows[i]["extensions"])
+            self.assertIn("defaultUser", rows[i]["setup_note"])
+            self.assertEqual(rows[i]["bundled_pass"], "unproven")
+        self.assertEqual(rows[178]["setup"], "bundled")
+
     def test_component_checks_require_the_upstream_process_or_pod(self):
         rows = self.query("--ids", "429,467,559")
         for i, observed in ((429, "KUBE-IPTABLES-HINT"), (467, "kube-apiserver"), (559, "pidof kubelet")):

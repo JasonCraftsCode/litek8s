@@ -136,6 +136,10 @@ def requirements(row):
         return gate
     if p == "upstream" or i in (9, 10):
         return "excluded", "", "Upstream or driver excludes this combination. See requirement and note."
+    if "[FeatureGate:AtomicWriteVolumeUserFields]" in row["spec"]:
+        return ("feature", "AtomicWriteVolumeUserFields",
+                "Requires the v1.37 alpha gate on the API server and Linux worker. "
+                "Verify defaultUser and per-item user ownership. Pod runAsUser alone cannot apply these overrides.")
     if p in ("csi", "csi-mock"):
         return storage(i, row)
     if p == "dra":
