@@ -29,7 +29,7 @@ active,Capabilities,Confirmed exclusion,CSI,capability,1362
 active,Capabilities,Confirmed exclusion,API and node diagnostics,capability,"79,298"
 active,Capabilities,Confirmed exclusion,API and node diagnostics,capability,910
 active,Capabilities,Confirmed exclusion,API and node diagnostics,capability,1072
-active,Capabilities,Confirmed exclusion,iSCSI,capability,"1934,1935,1936,1937,1938,1939,1940,1941,1942,1943,1944,1945,1946,1947,1948,1949,1950,1951,1952,1953,1954,1955,1956,1957,1958,1959,1960,1965,1967,1970,1971,1972,1973,1974,1975,1976,1977,1978,1979,1980,1981,1982,1983,1984,1985,1986,1987,1988,1989,1990,1991,1992,1993,1994,1995,1996,2001,2006,2008,2011,2012"
+active,Capabilities,Implement and verify native iSCSI,iSCSI,capability,"1934,1935,1936,1937,1938,1939,1940,1941,1942,1943,1944,1945,1946,1947,1948,1949,1950,1951,1952,1953,1954,1955,1956,1957,1958,1959,1960,1965,1967,1970,1971,1972,1973,1974,1975,1976,1977,1978,1979,1980,1981,1982,1983,1984,1985,1986,1987,1988,1989,1990,1991,1992,1993,1994,1995,1996,2001,2006,2008,2011,2012"
 active,Local fixtures,Confirmed exclusion,Native Windows,fixture,"1075,1076,1082,2705,2706,2707,2708,2709,2710,2711,2712,2713,2714,2715,2716,2717,2718,2719,2720,2721,2722,2723,2724,2725,2726,2727,2728,2729,2730,2731,2732,2733,2734,2735,2736,2737,2738,2739,2740,2741,2742"
 active,Local fixtures,Implement and verify SELinux,SELinux enforcing and restart controls,fixture,1135
 active,Local fixtures,Pilot local fixture,SELinux enforcing and restart controls,fixture,1137

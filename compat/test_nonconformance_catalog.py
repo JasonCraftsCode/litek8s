@@ -210,7 +210,10 @@ class DeploymentTests(unittest.TestCase):
     def test_registered_iscsi_restarts_exclude_other_storage(self):
         with patch("sys.argv", ["catalog", "--focus", "--ids", "1997,1998,1999,2000"]), contextlib.redirect_stdout(io.StringIO()):
             catalog.main()
-        for ids in ("1996", "1997,2050", "1997,2360"):
+        for ids in ("1955,1957", "1996", "1972", "1958,1959,1960"):
+            with patch("sys.argv", ["catalog", "--focus", "--ids", ids]), contextlib.redirect_stdout(io.StringIO()):
+                catalog.main()
+        for ids in ("1996,1997", "1996,1972", "1972,1960", "1961", "1997,2050", "1997,2360"):
             with self.subTest(ids=ids), patch("sys.argv", ["catalog", "--focus", "--ids", ids]), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 catalog.main()
 

@@ -137,6 +137,20 @@ def devices(i):
     return "extension", driver, note
 
 
+def iscsi_fixture(i):
+    # Keep pre-attached SELinux controls and unsupported patterns separate.
+    if i in (1958, 1959, 1960):
+        return "native-iscsi-block-restart"
+    if i in (1965, 1967, 1970, 1971, 1972):
+        return "native-iscsi-block"
+    if i in (1939, 1978):
+        return "native-iscsi-disruption"
+    if i in (1950, 1951, 1989, 1990, 2001):
+        return "native-iscsi-restart"
+    if 1934 <= i <= 1957 or 1973 <= i <= 1996 or i in (2006, 2008, 2011, 2012):
+        return "native-iscsi-filesystem"
+
+
 def local_media_fixture(i):
     # The upstream driver creates a fresh loop for each PV. Directory,
     # preformatted, SELinux and expansion controls use different backing.
@@ -213,6 +227,15 @@ def requirements(row):
     gate = platform(i, row["spec"])
     if gate:
         return gate
+    if fixture := iscsi_fixture(i):
+        note = ("Use a dedicated Linux crun guest, the privileged upstream target and open-iscsi. "
+                "Check authorization, target, session, LUN, actual publication and final logout. ")
+        if fixture.endswith("-restart"):
+            note += "Verify SSH, independent worker restart, PID change and recovery. "
+        if fixture.endswith("-disruption"):
+            note += "Verify subPath detach and replacement. "
+        return "fixture", "Native iSCSI", note + ("Never format Block." if "-block" in fixture else
+                                                "Require the original filesystem and UUID.")
     if fixture := local_media_fixture(i):
         note = ("Use an isolated Linux crun worker and a disposable loop device on dedicated scratch. "
                 "Verify the backing file, boot ID, disk sequence, PV UID and exclusive assignment. ")
