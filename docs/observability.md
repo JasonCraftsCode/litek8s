@@ -237,7 +237,7 @@ bearer token with `get` on `nodes/healthz` or `nodes/proxy` for that node.
 Use `nodes/healthz` for a probe that only needs the health check. The API
 server's own health checks are separate.
 
-The API server supports three read-only routes to the connected node agent.
+The API server supports fixed read-only routes to the connected node agent.
 
 - `GET /api/v1/nodes/<node>/proxy/metrics` returns the kubelet gauges and termination counters.
 - `GET /api/v1/nodes/<node>/proxy/metrics/resource` returns CPU and memory
@@ -245,7 +245,19 @@ The API server supports three read-only routes to the connected node agent.
 - `GET /api/v1/nodes/<node>/proxy/pods` lists each worker's Pod name,
   namespace, UID, IP and phase, including Pods still running a preStop hook.
 
-All three require `get` on `nodes/proxy`. You can also use `<node>:10250`.
+Other reads under the same node proxy use the following suffixes. For
+direct HTTPS requests use the same path starting at the slash and the
+listed permission for that node.
+
+| Path | Direct GET permission | Data |
+| --- | --- | --- |
+| `/runningpods/` | `nodes/pods` or `nodes/proxy` | Pod identities and phases for worker sandboxes seen running by the runtime |
+| `/stats/summary` | `nodes/stats` | Node filesystem, cumulative CPU and working set, Pod and container CPU and working set when available |
+| `/metrics/cadvisor` | `nodes/metrics` | Available machine, container cgroup and Pod network samples in Prometheus format |
+| `/metrics/probes` | `nodes/metrics` | `prober_probe_total` by Pod UID, container, probe type and result. Counts expire on Pod removal or agent restart |
+| `/logs/?query=litek8s-agent&tailLines=200` | `nodes/log` | Optional bounded Linux journal query |
+
+All proxy routes require `get` on `nodes/proxy`. You can also use `<node>:10250`.
 A `resourceNames` restriction must match the exact name including the port
 if specified. Other node proxy paths and ports are unsupported. The proxy
 returns HTTP 503 if the agent is unavailable, lacks the requested capability,
@@ -291,6 +303,54 @@ busiest first, refreshed every `--interval-secs` on a terminal and printed
 once when piped or with `--once`; `-n`, `-l`, `--containers` and
 `--sort-by cpu|memory|name` narrow and order it. It reads only the
 metrics API, so it works against any cluster with metrics-server too.
+
+### Optional Linux worker interfaces
+
+These settings belong to the worker process. They are off by default.
+For journal access set `LITEK8S_NODE_LOG_UNIT=litek8s-agent` to the actual
+systemd service name without `.service`. Only this exact service is available
+through `/logs/`. The worker runs `/usr/bin/journalctl` for the current boot
+with a four-second limit, up to 1 MiB and 1–1000 lines (default 100).
+Paths, multiple services, patterns and additional parameters are rejected.
+Restrict both `nodes/log` and `nodes/proxy` to trusted readers before
+enabling this because journal entries can contain sensitive values.
+
+For local gRPC tools, a root worker can use either or both settings.
+For example, in the worker's systemd service override use
+
+```ini
+[Service]
+RuntimeDirectory=litek8s-api
+RuntimeDirectoryMode=0700
+Environment=LITEK8S_POD_RESOURCES_SOCKET=/run/litek8s-api/podresources.sock
+Environment=LITEK8S_INSPECTION_SOCKET=/run/litek8s-api/cri.sock
+```
+
+Use distinct absolute `.sock` paths under an existing private root-owned
+directory without symlinks. The worker checks peer credentials, creates
+mode 0600 sockets and keeps an ownership record beside each socket for
+restart recovery. A bind failure stops startup. Keep these sockets out of
+untrusted Pods. Neither service is accessible through the node proxy.
+
+* PodResources v1 implements `List`, `Get` and `GetAllocatableResources`.
+  It reports device-plugin assignments, healthy inventory and prepared
+  DRA devices. Shared CPU and memory limits give no exclusive IDs or NUMA
+  reservations. The [schema](../proto/podresources/api.proto) is from
+  `k8s.io/kubelet` v0.37.3.
+* The inspection endpoint requires native crun. It serves CRI v1 version,
+  status, sandbox and container lists and status, container stats and
+  `StopContainer`. Use a full managed workload ID and a timeout of 0–60
+  seconds. A stop can interrupt service. Normal Pod restart policy applies.
+  This endpoint reports `InspectionOnly` and cannot launch Pods, pull
+  images, execute commands or remove containers. Keep external CRI workers
+  on their runtime's socket. No new daemon or shim is required.
+
+On the worker, as root, read the current attempts with
+
+```sh
+crictl --runtime-endpoint unix:///run/litek8s-api/cri.sock ps
+crictl --runtime-endpoint unix:///run/litek8s-api/cri.sock stats
+```
 
 ## Logs
 

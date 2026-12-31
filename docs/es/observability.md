@@ -251,7 +251,7 @@ se requiere `get` sobre `nodes/pods` o `nodes/proxy`. Las sondas de
 para una sonda que solo comprueba el estado. Las comprobaciones de estado
 del servidor de API son independientes.
 
-El servidor de API admite tres rutas de solo lectura al agente conectado al nodo.
+El servidor de API admite rutas fijas de solo lectura al agente conectado al nodo.
 
 - `GET /api/v1/nodes/<nodo>/proxy/metrics` devuelve los indicadores y contadores de terminaciones de kubelet.
 - `GET /api/v1/nodes/<nodo>/proxy/metrics/resource` devuelve muestras de CPU
@@ -259,7 +259,19 @@ El servidor de API admite tres rutas de solo lectura al agente conectado al nodo
 - `GET /api/v1/nodes/<nodo>/proxy/pods` indica el nombre, espacio de nombres,
   UID, IP y fase de cada Pod del agente, incluidos los que aún ejecutan un hook preStop.
 
-Las tres rutas requieren `get` sobre `nodes/proxy`. También puedes usar
+El mismo proxy de nodos admite los siguientes sufijos. Para acceder por
+HTTPS directo usa la ruta desde la barra inicial y el permiso indicado
+para ese nodo.
+
+| Ruta | Permiso GET directo | Datos |
+| --- | --- | --- |
+| `/runningpods/` | `nodes/pods` o `nodes/proxy` | Identidades y fases de los Pods cuyo sandbox está en ejecución según el runtime |
+| `/stats/summary` | `nodes/stats` | Sistema de archivos del nodo, CPU acumulada y memoria activa, y CPU y memoria activa de Pods y contenedores cuando hay muestras |
+| `/metrics/cadvisor` | `nodes/metrics` | Muestras disponibles de la máquina, cgroups de contenedores y red de los Pods en formato Prometheus |
+| `/metrics/probes` | `nodes/metrics` | `prober_probe_total` por UID de Pod, contenedor, tipo de sonda y resultado. Los contadores se borran al eliminar el Pod o reiniciar el agente |
+| `/logs/?query=litek8s-agent&tailLines=200` | `nodes/log` | Consulta opcional y limitada del registro de Linux |
+
+Todas las rutas del proxy requieren `get` sobre `nodes/proxy`. También puedes usar
 `<nodo>:10250`. Si restringes el acceso mediante `resourceNames`, el nombre
 debe coincidir exactamente, incluido el puerto si se especifica. No se admiten
 otras rutas ni puertos del proxy de nodos. El proxy devuelve HTTP 503 si el
@@ -309,6 +321,58 @@ actualizados cada `--interval-secs` en una terminal e impresos una sola vez
 cuando se redirige la salida o con `--once`; `-n`, `-l`, `--containers` y
 `--sort-by cpu|memory|name` lo acotan y ordenan. Solo lee la API de métricas,
 así que también funciona contra cualquier cluster con metrics-server.
+
+### Interfaces opcionales del agente Linux
+
+El proceso del agente tiene estas opciones desactivadas de forma predeterminada.
+Para consultar el registro, configura `LITEK8S_NODE_LOG_UNIT=litek8s-agent`
+con el nombre real del servicio de systemd sin `.service`. Solo se admite ese
+servicio exacto en `/logs/`. El agente ejecuta `/usr/bin/journalctl` para el
+arranque actual con límites de cuatro segundos, 1 MiB y entre 1 y 1000 líneas
+(100 por defecto). Rechaza rutas, varios servicios, patrones y parámetros
+adicionales. Antes de activarlo, restringe `nodes/log` y `nodes/proxy` a
+lectores de confianza porque las entradas pueden contener datos confidenciales.
+
+Para las herramientas gRPC locales, un agente que se ejecute como root
+puede usar una o ambas opciones. Un ejemplo de configuración adicional
+del servicio de systemd del agente es
+
+```ini
+[Service]
+RuntimeDirectory=litek8s-api
+RuntimeDirectoryMode=0700
+Environment=LITEK8S_POD_RESOURCES_SOCKET=/run/litek8s-api/podresources.sock
+Environment=LITEK8S_INSPECTION_SOCKET=/run/litek8s-api/cri.sock
+```
+
+Usa rutas absolutas `.sock` distintas bajo un directorio privado de root
+ya existente y sin enlaces simbólicos. El agente comprueba las credenciales
+del cliente, crea sockets con modo 0600 y guarda un registro de propiedad
+junto a cada socket para recuperarlo al reiniciar. Si no puede abrir el
+socket, falla el arranque. Evita exponer estos sockets a Pods que no sean
+de confianza. Ninguno de los servicios está disponible en el proxy del nodo.
+
+* PodResources v1 implementa `List`, `Get` y `GetAllocatableResources`.
+  Informa de asignaciones de plugins de dispositivos, inventario en buen
+  estado y dispositivos DRA preparados. Los límites compartidos de CPU y
+  memoria no asignan identificadores exclusivos ni reservas NUMA.
+  El [esquema](../../proto/podresources/api.proto) procede de
+  `k8s.io/kubelet` v0.37.3.
+* El socket de inspección requiere crun nativo. Ofrece versión y estado
+  CRI v1, listas y estado de sandboxes y contenedores, estadísticas de
+  contenedores y `StopContainer`. Usa el ID completo del contenedor gestionado
+  y un plazo de 0 a 60 segundos. La parada puede interrumpir el servicio.
+  Rige la política de reinicio del Pod. Este socket informa de
+  `InspectionOnly` y no permite iniciar Pods, descargar imágenes, ejecutar
+  comandos ni eliminar contenedores. Los agentes con CRI externo usan el
+  socket de su runtime. No hace falta otro proceso ni otro shim.
+
+Para ver los intentos actuales en el nodo como root, ejecuta
+
+```sh
+crictl --runtime-endpoint unix:///run/litek8s-api/cri.sock ps
+crictl --runtime-endpoint unix:///run/litek8s-api/cri.sock stats
+```
 
 ## Logs
 
