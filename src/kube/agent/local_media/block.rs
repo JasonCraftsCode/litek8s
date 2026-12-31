@@ -169,6 +169,7 @@ fn interrupted_publication_recovers_without_following_or_replacing_links() -> Re
     let root = tempfile::tempdir()?;
     let pod = root.path().join("pods/first");
     let disk = Assignment {
+        iscsi: None,
         pv_uid: "pv".into(),
         path: "/dev/example".into(),
         device: "7:1".into(),

@@ -103,7 +103,7 @@ impl Assignment {
             &disk,
             cancel,
         )?;
-        if signatures == "ext4" {
+        if signatures == "ext4" || self.iscsi.is_some() && signatures == "ext2" {
             return local_device::check_ext4(&disk, uuid);
         }
         ensure!(
@@ -300,6 +300,14 @@ pub(crate) struct Publication {
 }
 
 impl Publication {
+    pub(in crate::kube::agent) fn iscsi(&self) -> Option<&iscsi::Lease> {
+        self.intent.disk.iscsi.as_ref()
+    }
+
+    pub(in crate::kube::agent) fn read_only(&self) -> bool {
+        self.intent.read_only
+    }
+
     pub(in crate::kube::agent) fn identity(&self) -> (&Path, &str, u64) {
         (
             &self.intent.disk.path,
@@ -314,6 +322,20 @@ impl Publication {
             .ancestors()
             .nth(3)
             .context("invalid publication")?;
+        if let Some(lease) = self.iscsi() {
+            let disk = &self.intent.disk;
+            ensure!(
+                disk.path == path && self.intent.root(&self.target)?.1 == self.mount,
+                "iSCSI mount changed"
+            );
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(path)?;
+            disk.verify(&file)?;
+            lease.verify(pod, file.metadata()?.rdev())?;
+            return local_device::check_ext4(&file, &disk.uuid);
+        }
         let (_lock, now, file) = assigned(pod, &self.intent.disk.pv_uid, path, "Filesystem")?;
         ensure!(
             now == self.intent.disk && self.intent.root(&self.target)?.1 == self.mount,
@@ -334,6 +356,21 @@ pub(in crate::kube::agent) fn publish(
     cancel: watch::Receiver<bool>,
 ) -> Result<Publication> {
     active(&cancel)?;
+    let (_lock, disk, file) = assigned(pod, uid, path, "Filesystem")?;
+    publish_disk(pod, name, disk, file, read_only, group, context, cancel)
+}
+
+pub(super) fn publish_disk(
+    pod: &Path,
+    name: &str,
+    disk: Assignment,
+    file: File,
+    read_only: bool,
+    group: Option<FilesystemGroup>,
+    context: Option<String>,
+    cancel: watch::Receiver<bool>,
+) -> Result<Publication> {
+    active(&cancel)?;
     ensure!(
         context.is_some() == selinux::enabled(),
         "local filesystem needs a matching SELinux mount policy"
@@ -343,7 +380,6 @@ pub(in crate::kube::agent) fn publish(
     checked_dir(pod, &base)?;
     let guard = File::open(&base)?;
     guard.try_lock().context("local publication busy")?;
-    let (_lock, disk, file) = assigned(pod, uid, path, "Filesystem")?;
     let intent = Intent {
         disk,
         read_only,

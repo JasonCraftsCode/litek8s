@@ -71,7 +71,7 @@ impl Device {
 
 // Verify the kernel's active session and SCSI address, even when the same
 // device node and filesystem UUID are reused by another target.
-fn verify_session(sys: &Path, rdev: u64, target: &IscsiTarget) -> Result<()> {
+pub(super) fn verify_session(sys: &Path, rdev: u64, target: &IscsiTarget) -> Result<u32> {
     let dev = format!("{}:{}", libc::major(rdev), libc::minor(rdev));
     let scsi = sys
         .join("dev/block")
@@ -113,7 +113,7 @@ fn verify_session(sys: &Path, rdev: u64, target: &IscsiTarget) -> Result<()> {
             && port.trim().parse::<u16>()? == target.target_portal.port(),
         "unexpected iSCSI session"
     );
-    Ok(())
+    Ok(session)
 }
 
 pub(super) enum Source {

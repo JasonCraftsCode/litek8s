@@ -122,7 +122,7 @@ pub(super) async fn reconcile<R: super::PodRuntime>(
     let mut retry = false;
     let (ns, name) = util::ns_name(pod);
     for (key, volume) in volumes {
-        let super::volumes::Prepared::Media { publication, claim } = volume else {
+        let super::volumes::Prepared::Media { publication, claim: Some(claim) } = volume else {
             continue;
         };
         if claim.read_only || !publication.growth_enabled() {

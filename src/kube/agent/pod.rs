@@ -507,7 +507,7 @@ fn resize_enabled<R: PodRuntime>(w: &Worker<R>) -> bool {
     let Some(volumes) = &w.volumes else { return false };
     w.agent.csi.is_some() || volumes.values().any(|volume| match volume {
         #[cfg(target_os = "linux")]
-        Prepared::Media { publication, claim } => !claim.read_only && publication.growth_enabled(),
+        Prepared::Media { publication, claim: Some(claim) } => !claim.read_only && publication.growth_enabled(),
         _ => false,
     })
 }
@@ -851,6 +851,22 @@ impl<R: PodRuntime> Worker<R> {
                 }
             }
             let check_mounts = super::pod_dir_overlaps_kubelet(&self.agent.config().root_dir);
+            #[cfg(target_os = "linux")]
+            if self.dir.join(super::iscsi::MARKERS).exists() {
+                let dir = self.dir.clone();
+                // Login or logout can still be in flight after Pod cancellation.
+                // Retain the directory for the orphan sweep on persistent errors.
+                for _ in 0..3 {
+                    let path = dir.clone();
+                    match tokio::task::spawn_blocking(move || super::remove_pod_dir(&path, check_mounts, true)).await {
+                        Ok(Ok(())) => return,
+                        Ok(Err(e)) => eprintln!("node-agent: iSCSI teardown: {e:#}"),
+                        Err(e) => eprintln!("node-agent: iSCSI teardown task: {e}"),
+                    }
+                    tokio::time::sleep(CLEANUP_RETRY).await;
+                }
+                return;
+            }
             let _ = super::remove_pod_dir(&self.dir, check_mounts, true);
         };
         tokio::pin!(csi_cleanup, device_cleanup, dra_cleanup, file_cleanup);
@@ -3143,7 +3159,7 @@ impl<R: PodRuntime> Worker<R> {
                     #[cfg(target_os = "linux")]
                     Prepared::Nfs { publication, claim: Some(claim) } => json!(["nfs", publication.export, claim.pv_uid, claim.read_only]),
                     #[cfg(target_os = "linux")]
-                    Prepared::Media { publication, claim } => json!(["local-ext4", publication.identity(), claim.pv_uid, claim.read_only]),
+                    Prepared::Media { publication, claim: Some(claim) } => json!(["local-ext4", publication.identity(), claim.pv_uid, claim.read_only]),
                     #[cfg(target_os = "linux")]
                     Prepared::Device { publication, claim } => json!(["device", publication.identity(), claim.pv_uid, claim.read_only]),
                     Prepared::Static { path, host_path_type, claim, .. } => json!(["static", path, host_path_type, claim.read_only]),
@@ -3966,7 +3982,8 @@ impl<R: PodRuntime> Worker<R> {
                 || matches!(prepared, Prepared::Image(..) | Prepared::Csi { read_only: true, .. } | Prepared::Named { read_only: true, .. })
                 || prepared.claim().is_some_and(|claim| claim.read_only);
             #[cfg(target_os = "linux")]
-            let read_only = read_only || matches!(prepared, Prepared::Nfs { publication, .. } if publication.read_only);
+            let read_only = read_only || matches!(prepared, Prepared::Nfs { publication, .. } if publication.read_only)
+                || matches!(prepared, Prepared::Media { publication, .. } if publication.read_only());
             let propagation = if matches!(prepared, Prepared::Image(..)) {
                 Propagation::Private
             } else {

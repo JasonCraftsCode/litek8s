@@ -30,6 +30,7 @@ impl Loop {
         let mut disk = Self {
             root,
             assignment: Assignment {
+                iscsi: None,
                 path,
                 device: String::new(),
                 boot_id: String::new(),

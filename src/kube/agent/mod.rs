@@ -34,6 +34,8 @@ pub(crate) mod image_trust;
 mod kube_router;
 mod kubelet;
 #[cfg(target_os = "linux")]
+mod iscsi;
+#[cfg(target_os = "linux")]
 mod local_device;
 #[cfg(target_os = "linux")]
 mod local_media;
@@ -688,6 +690,11 @@ fn pod_dir_overlaps_kubelet(root: &Path) -> bool {
 
 fn remove_pod_dir(path: &Path, check_mounts: bool, removal_confirmed: bool) -> anyhow::Result<()> {
     #[cfg(target_os = "linux")]
+    let session_guard = if path.join(iscsi::MARKERS).try_exists()? {
+        anyhow::ensure!(removal_confirmed, "iSCSI still in use");
+        Some(iscsi::reserve(path)?)
+    } else { None };
+    #[cfg(target_os = "linux")]
     if path.join("local-volumes").try_exists()? {
         anyhow::ensure!(removal_confirmed, "local volume still in use");
         selinux::unpublish_local(path)?;
@@ -717,6 +724,10 @@ fn remove_pod_dir(path: &Path, check_mounts: bool, removal_confirmed: bool) -> a
     if check_mounts || path.join("volume-subpaths").try_exists()? {
         anyhow::ensure!(removal_confirmed, "container removal has not finished");
         csi::ensure_unmounted_tree(path)?;
+    }
+    #[cfg(target_os = "linux")]
+    if session_guard.is_some() {
+        iscsi::unpublish(path)?;
     }
     match std::fs::remove_dir_all(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -1330,6 +1341,17 @@ impl<R: PodRuntime> Agent<R> {
                 if !workers.contains_key(&name)
                     && orphan_pod_dir_may_be_removed(&name, &known, &live, overlaps, journal.as_ref())
                 {
+                    #[cfg(target_os = "linux")]
+                    if entry.path().join(iscsi::MARKERS).exists() && !live.contains(&name) {
+                        // Never run iscsiadm under the worker map lock.
+                        let path = entry.path();
+                        tokio::task::spawn_blocking(move || {
+                            if let Err(e) = remove_pod_dir(&path, overlaps, true) {
+                                eprintln!("node-agent: orphan iSCSI teardown: {e:#}");
+                            }
+                        });
+                        continue;
+                    }
                     // Native NFS targets live below the Pod directory even
                     // when the node directory is disjoint from the kubelet.
                     let _ = remove_pod_dir(&entry.path(), overlaps, !live.contains(&name));

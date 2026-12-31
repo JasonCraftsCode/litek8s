@@ -14,13 +14,15 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use super::registered;
+use super::{iscsi, registered};
 pub(super) mod block;
 pub(super) mod filesystem;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Assignment {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    iscsi: Option<iscsi::Lease>,
     pv_uid: String,
     boot_id: String,
     diskseq: u64,
@@ -144,7 +146,8 @@ fn assigned(pod: &Path, uid: &str, path: &Path, mode: &str) -> Result<(File, Ass
     lock.try_lock().context("local disk preparation busy")?;
     let assignment: Assignment = serde_json::from_reader(&lock)?;
     ensure!(
-        assignment.pv_uid == uid
+        assignment.iscsi.is_none()
+            && assignment.pv_uid == uid
             && assignment.path == path
             && assignment.mode == mode
             && (mode != "Block" || assignment.uuid.is_empty() && !assignment.format_blank),
@@ -165,13 +168,17 @@ pub(crate) struct Raw {
 impl Raw {
     pub(super) fn open(pod: &Path, uid: &str, path: &Path, _reservation: File) -> Result<Self> {
         let (_lock, assignment, file) = assigned(pod, uid, path, "Block")?;
+        Self::publish(pod, assignment, file)
+    }
+
+    fn publish(pod: &Path, assignment: Assignment, file: File) -> Result<Self> {
         // Share the exclusive kernel claim across consumers of this exact
         // PV. A weak entry never keeps a device open past the last consumer.
         static CLAIMS: OnceLock<Mutex<HashMap<(u64, String), Weak<File>>>> = OnceLock::new();
         let mut claims = CLAIMS.get_or_init(Default::default).lock().unwrap();
         claims.retain(|_, f| f.strong_count() != 0);
         let slot = claims
-            .entry((assignment.diskseq, uid.to_owned()))
+            .entry((assignment.diskseq, assignment.pv_uid.clone()))
             .or_default();
         let pinned = if let Some(existing) = slot.upgrade() {
             existing
@@ -194,11 +201,24 @@ impl Raw {
         })
     }
 
+    pub(super) fn iscsi(&self) -> Option<&iscsi::Lease> {
+        self.assignment.iscsi.as_ref()
+    }
+
     pub(super) fn identity(&self) -> (&Path, u64) {
         (&self.assignment.path, self.assignment.diskseq)
     }
 
     pub(super) fn verify(&self, pod: &Path, uid: &str, path: &Path) -> Result<()> {
+        if let Some(lease) = self.iscsi() {
+            ensure!(
+                self.assignment.pv_uid == uid && self.assignment.path == path,
+                "wrong iSCSI binding"
+            );
+            lease.verify(pod, self.file.metadata()?.rdev())?;
+            block::verify(pod, &self.assignment)?;
+            return self.assignment.verify(&self.file);
+        }
         let (_lock, now, _) = assigned(pod, uid, path, "Block")?;
         ensure!(now == self.assignment, "local block assignment changed");
         block::verify(pod, &now)?;
@@ -208,3 +228,72 @@ impl Raw {
 
 #[cfg(all(test, litek8s_fixture = "local-media"))]
 mod tests;
+
+// Session ownership is established by the iSCSI backend. Reuse the same
+// whole-disk and publication checks without minting local registrations.
+pub(super) struct NetworkDisk(Assignment, File);
+
+impl NetworkDisk {
+    pub(super) fn open(
+        pod: &Path,
+        uid: String,
+        path: PathBuf,
+        bytes: u64,
+        uuid: String,
+        lease: iscsi::Lease,
+    ) -> Result<Self> {
+        ensure!(
+            path.parent() == Some(Path::new("/dev"))
+                && path.symlink_metadata()?.file_type().is_block_device(),
+            "expected a direct iSCSI device"
+        );
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)?;
+        let rdev = file.metadata()?.rdev();
+        lease.verify(pod, rdev)?;
+        let disk = Assignment {
+            iscsi: Some(lease),
+            pv_uid: uid,
+            path,
+            bytes,
+            mode: if uuid.is_empty() {
+                "Block"
+            } else {
+                "Filesystem"
+            }
+            .into(),
+            boot_id: fs::read_to_string("/proc/sys/kernel/random/boot_id")?
+                .trim()
+                .into(),
+            device: device_number(rdev),
+            diskseq: diskseq(&file)?,
+            uuid,
+            format_blank: false,
+            grow_to: None,
+        };
+        disk.verify(&file)?;
+        block::check(pod, &disk)?;
+        Ok(Self(disk, file))
+    }
+
+    pub(super) fn raw(self, pod: &Path) -> Result<Raw> {
+        ensure!(self.0.mode == "Block", "expected raw LUN");
+        let _reservation = block::reserve(pod)?;
+        Raw::publish(pod, self.0, self.1)
+    }
+
+    pub(super) fn mount(
+        self,
+        pod: &Path,
+        name: &str,
+        read_only: bool,
+        group: Option<super::runtime::FilesystemGroup>,
+        context: Option<String>,
+        cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<filesystem::Publication> {
+        ensure!(self.0.mode == "Filesystem", "expected filesystem LUN");
+        filesystem::publish_disk(pod, name, self.0, self.1, read_only, group, context, cancel)
+    }
+}

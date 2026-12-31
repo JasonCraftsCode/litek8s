@@ -43,7 +43,7 @@ pub(crate) enum Prepared {
     #[cfg(target_os = "linux")]
     Nfs { publication: super::nfs::Publication, claim: Option<ClaimMount> },
     #[cfg(target_os = "linux")]
-    Media { publication: super::local_media::filesystem::Publication, claim: ClaimMount },
+    Media { publication: super::local_media::filesystem::Publication, claim: Option<ClaimMount> },
     #[cfg(target_os = "linux")]
     Device { publication: super::local_device::Publication, claim: ClaimMount },
     Static {
@@ -138,9 +138,9 @@ impl Prepared {
         match self {
             Self::Named { claim, .. } | Self::Csi { claim, .. } | Self::CsiBlock { claim, .. } => claim.as_ref(),
             #[cfg(target_os = "linux")]
-            Self::Device { claim, .. } | Self::Media { claim, .. } | Self::LocalBlock { claim, .. } => Some(claim),
+            Self::Device { claim, .. } | Self::LocalBlock { claim, .. } => Some(claim),
             #[cfg(target_os = "linux")]
-            Self::Nfs { claim, .. } => claim.as_ref(),
+            Self::Nfs { claim, .. } | Self::Media { claim, .. } => claim.as_ref(),
             Self::Static { claim, .. } => Some(claim),
             _ => None,
         }
@@ -358,6 +358,17 @@ fn local_block_source<'a>(pv: &'a Value, pvc: &Value, node: &Value) -> Result<&'
         return Err("local block binding or node identity changed".into());
     }
     Ok(Path::new(s(pv, "/spec/local/path")))
+}
+
+#[cfg(target_os = "linux")]
+fn iscsi_binding(pv: &Value, pvc: &Value, node: &Value) -> Result<local_volume::IscsiTarget, String> {
+    if !local_volume::bound_to(pv, pvc) || !scheduler::volume_fits_node(pv, node)
+        || local_volume::recorded_volume_uid(pvc).is_empty()
+        || util::is_deleting(pv) || util::is_deleting(pvc)
+    {
+        return Err("iSCSI requires a live matching binding on this node".into());
+    }
+    local_volume::iscsi_target(pv).ok_or_else(|| "unsupported iSCSI source or volume mode".into())
 }
 
 fn local_mount_source<'a>(pv: &'a Value, pvc: &Value, node: &Value) -> Result<Backing<'a>, String> {
@@ -691,6 +702,14 @@ impl<R: PodRuntime> Agent<R> {
         let node = self.current_volume_node().await?;
         #[cfg(target_os = "linux")]
         if let Prepared::LocalBlock { raw, .. } = prepared {
+            if let Some(lease) = raw.iscsi() {
+                let target = iscsi_binding(&pv, &pvc, &node)?;
+                if !lease.matches(&target, claim.read_only) {
+                    return Err("iSCSI block source changed".into());
+                }
+                let dir = self.config().root_dir.join("pods").join(util::uid(pod));
+                return raw.verify(&dir, &claim.pv_uid, raw.identity().0).map_err(|e| format!("{e:#}"));
+            }
             let path = local_block_source(&pv, &pvc, &node)?;
             let dir = self.config().root_dir.join("pods").join(util::uid(pod));
             return raw.verify(&dir, &claim.pv_uid, path).map_err(|e| format!("{e:#}"));
@@ -698,7 +717,11 @@ impl<R: PodRuntime> Agent<R> {
         let source = local_mount_source(&pv, &pvc, &node)?;
         match (prepared, source) {
             #[cfg(target_os = "linux")]
-            (Prepared::Media { publication, .. }, Backing::Path { path, .. }) if pv["spec"]["local"].is_object() =>
+            (Prepared::Media { publication, .. }, Backing::Iscsi(target))
+                if publication.iscsi().is_some_and(|lease| lease.matches(&target, claim.read_only)) =>
+                publication.verify(publication.identity().0).map_err(|e| format!("{e:#}")),
+            #[cfg(target_os = "linux")]
+            (Prepared::Media { publication, .. }, Backing::Path { path, .. }) if pv["spec"]["local"].is_object() && publication.iscsi().is_none() =>
                 publication.verify(Path::new(path)).map_err(|e| format!("{e:#}")),
             #[cfg(target_os = "linux")]
             (Prepared::Device { publication, .. }, Backing::Iscsi(target)) if publication.iscsi.as_ref()==Some(&target) =>
@@ -849,6 +872,35 @@ impl<R: PodRuntime> Agent<R> {
             .map_err(|e| format!("nfs volume {name:?}: {e:#}"))
     }
 
+    #[cfg(target_os = "linux")]
+    async fn publish_iscsi(&self, pod: &Value, name: &str, target: local_volume::IscsiTarget,
+        claim: Option<ClaimMount>, block: bool) -> Result<Prepared, String>
+    {
+        let uid = s(pod, "/metadata/uid");
+        if self.runtime().scheme() != "crun" || !super::registered::component(uid)
+            || !super::registered::component(name) || util::is_deleting(pod)
+        {
+            return Err(format!("iscsi volume {name:?} requires a live crun Pod"));
+        }
+        let dir = self.config().root_dir.join("pods").join(uid);
+        let read_only = target.read_only || claim.as_ref().is_some_and(|c| c.read_only);
+        let group = if block { None } else { filesystem_group(pod, read_only)? };
+        let context = if !block && super::selinux::enabled() {
+            if pod["spec"]["securityContext"]["seLinuxChangePolicy"] == "Recursive" {
+                return Err("iSCSI requires SELinux mount labeling".into());
+            }
+            super::selinux::volume_label(pod, &dir, name, false).map_err(|e| e.to_string())?
+        } else { None };
+        let cancel = self.workers.lock().unwrap().get_mut(uid)
+            .map(|worker| worker.cancel_boot.get_or_insert_with(|| tokio::sync::watch::channel(false).0).subscribe())
+            .ok_or("iSCSI Pod worker is gone")?;
+        let reservation = super::iscsi::reserve(&dir).map_err(|e| format!("{e:#}"))?;
+        let request = super::iscsi::Request { pod: dir, name: name.into(),
+            namespace: s(pod, "/metadata/namespace").into(), claim, target, block, group, context, cancel };
+        tokio::task::spawn_blocking(move || request.publish(reservation))
+            .await.map_err(|e| e.to_string())?.map_err(|e| format!("iscsi volume {name:?}: {e:#}"))
+    }
+
     async fn prepare_claim_volume(&self, pod: &Value, volume: &Value, claim: &str, microvm: bool) -> Result<Prepared, String> {
         let ns = s(pod, "/metadata/namespace");
         let uid = s(pod, "/metadata/uid");
@@ -916,6 +968,12 @@ impl<R: PodRuntime> Agent<R> {
             };
             return Ok(prepared);
         }
+        // Keep the administrator-attached SELinux RWOP backend distinct.
+        #[cfg(target_os = "linux")]
+        if pv_obj["spec"]["iscsi"].is_object() && !csi::read_write_once_pod(&pvc) {
+            let target = iscsi_binding(&pv_obj, &pvc, &self.current_volume_node().await?)?;
+            return self.publish_iscsi(pod, s(volume, "/name"), target, Some(binding), block).await;
+        }
         if block || csi::volume_mode(&pvc) == "Block" {
             #[cfg(target_os = "linux")]
             if self.runtime().scheme() == "crun" && pv_obj["spec"]["local"].is_object() {
@@ -965,7 +1023,7 @@ impl<R: PodRuntime> Agent<R> {
                 .await.map_err(|e| e.to_string())?.map_err(|e| format!("{e:#}"))?;
             self.track_claim(uid, crate::obs::node::ClaimRef { namespace: ns.to_string(), claim: claim.to_string(),
                 path: publication.target.clone(), capacity: capacity.map(|c| c as u64), usage: None, block: false });
-            return Ok(Prepared::Media { publication, claim: binding });
+            return Ok(Prepared::Media { publication, claim: Some(binding) });
         }
         if pv_obj["spec"]["local"]["fsType"] == "ext4" {
             return Err("explicit ext4 requires an assigned local block device".into());
@@ -1097,6 +1155,24 @@ impl<R: PodRuntime> Agent<R> {
         let mut out = HashMap::new();
         for volume in defined {
             let name = s(volume, "/name").to_string();
+            if !volume["iscsi"].is_null() {
+                if microvm || volume.as_object().is_none_or(|fields| fields.iter()
+                    .any(|(k, v)| k != "name" && k != "iscsi" && !v.is_null())) {
+                    return Err(format!("invalid iscsi volume {name:?}"));
+                }
+                if !mounted.contains(&name) { continue; }
+                check_volume_mode(pod, &name, "Filesystem")?;
+                #[cfg(not(target_os = "linux"))]
+                return Err(format!("iscsi volume {name:?} requires Linux"));
+                #[cfg(target_os = "linux")]
+                {
+                    let target = local_volume::IscsiTarget::source(&volume["iscsi"], false)
+                        .ok_or_else(|| format!("invalid iscsi volume {name:?}: require one IPv4 portal, IQN, LUN 0–255, default interface, no CHAP or multipath and default or ext4 filesystem"))?;
+                    let prepared = self.publish_iscsi(pod, &name, target, None, false).await?;
+                    out.insert(name, prepared);
+                    continue;
+                }
+            }
             // Registry I/O runs separately so Pod deletion can cancel setup.
             if volume.get("image").is_some_and(|source| !source.is_null()) {
                 continue;
