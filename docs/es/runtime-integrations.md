@@ -242,7 +242,7 @@ Borrar el registro no revoca un montaje activo.
   registra la ruta directa y el UUID del sistema de archivos obtenido con
   `blkid`, por ejemplo
   `{"path":"/dev/vdc","uuid":"11223344-5566-7788-99aa-bbccddeeff00"}`.
-  El agente nunca formatea el disco. Rechaza un dispositivo ocupado o un
+  Este registro nunca autoriza el [formateo](local-volumes.md#dispositivos-locales-dedicados-en-linux). Rechaza un dispositivo ocupado o un
   UUID distinto.
 * Para iSCSI con sesión ya iniciada usa un portal IPv4, un LUN,
   `ReadWriteOncePod`, `Retain` y un sistema de archivos compatible con

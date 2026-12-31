@@ -25,8 +25,8 @@ el volumen y en la solicitud. Un grupo con nombre puede utilizar una
 StorageClass con `kubernetes.io/no-provisioner` o funcionar sin un objeto
 StorageClass. Una solicitud con `storageClassName: ""` también necesita un
 selector de etiquetas no vacío. El controlador comprueba los modos de
-acceso, la capacidad solicitada y las etiquetas de los volúmenes de sistema
-de archivos disponibles. Prefiere la combinación más ajustada de modos de
+acceso, la capacidad, las etiquetas y el modo del volumen. Los PV locales
+`Block` se seleccionan por separado de los de modo `Filesystem`. Prefiere la combinación más ajustada de modos de
 acceso y después la menor capacidad suficiente. Esta búsqueda excluye los
 clones, las restauraciones y los volúmenes aprovisionados por un proveedor
 externo.
@@ -50,13 +50,93 @@ nodo apto. Varios montajes de una misma solicitud usan un solo volumen.
   elimina antes los consumidores anteriores.
 - Un `hostPath` PV estático asocia `spec.hostPath.path`. Los tipos admitidos son `Directory`, `DirectoryOrCreate`, `File` y `FileOrCreate`. Un tipo vacío acepta un directorio o un archivo existente. Se puede establecer la afinidad del nodo cuando la ruta solo está disponible en nodos específicos. Un provisionador externo puede gestionar el ciclo de vida de un `hostPath` PV vinculado, mientras que litek8s lo monta utilizando el UID de la solicitud existente y la ruta declarada.
 
-Los volúmenes de ruta estática utilizan una única fuente con una ruta absoluta debajo de la raíz del host, sin componentes `..` y el modo de volumen `Filesystem`. Con crun integrado, `subPath` puede seleccionar un archivo o directorio en un volumen `hostPath` en línea o en un volumen estático `local` o `hostPath`. El entorno de ejecución ancla el objeto seleccionado en su propio espacio de nombres de montaje. Docker y los demonios CRI resuelven las rutas de enlace en su propio entorno de montaje, por lo que estas plataformas rechazan estas solicitudes de `subPath` antes de enviar un montaje. crun también crea un directorio faltante `subPath` y preserva los sistemas de archivos ya montados dentro de la selección. Las opciones de montaje estáticas, el formato de sistema de archivos y los dispositivos de bloque no son compatibles. Utilice `Retain` para volúmenes de respaldo estáticos. litek8s gestiona la limpieza de los volúmenes de ejecución combinados.
+Los volúmenes de ruta estática utilizan una única fuente con una ruta absoluta debajo de la raíz del host, sin componentes `..` y el modo de volumen `Filesystem`. Con crun integrado, `subPath` puede seleccionar un archivo o directorio en un volumen `hostPath` en línea o en un volumen estático `local` o `hostPath`. El entorno de ejecución ancla el objeto seleccionado en su propio espacio de nombres de montaje. Docker y los demonios CRI resuelven las rutas de enlace en su propio entorno de montaje, por lo que estas plataformas rechazan estas solicitudes de `subPath` antes de enviar un montaje. crun también crea un directorio faltante `subPath` y preserva los sistemas de archivos ya montados dentro de la selección. Las opciones de montaje estáticas no son compatibles. Utilice `Retain` para volúmenes de respaldo estáticos. litek8s gestiona la limpieza de los volúmenes de ejecución combinados.
 
 Cuando un montaje usa `subPathExpr`, cada variable de entorno referenciada
 debe tener un valor no vacío. Si falta una variable o su valor está vacío,
 el contenedor queda en espera con `CreateContainerConfigError` para evitar
 que monte un directorio más amplio. Usa `$$(NAME)` para incluir el texto
 literal `$(NAME)` en una expresión.
+
+### Dispositivos locales dedicados en Linux
+
+Usa un PV estático `local` con `Retain`, afinidad a un solo nodo, la ruta
+directa `/dev/<nombre>` de un disco entero dedicado y el mismo modo en el
+PV y la PVC. Usa crun en Linux con números de secuencia de disco (Linux
+5.16 o posterior). Reserva el disco exclusivamente para ese PV. Nunca
+asignes discos de arranque, compartidos, particionados o de usuarios.
+Desactiva el montaje automático y excluye a otros escritores, incluidos
+los que puedan modificar el archivo de un dispositivo de bucle. La apertura
+exclusiva del núcleo no impide todas las escrituras externas. Los contenedores
+privilegiados ya tienen acceso a los dispositivos del host y pueden eludir
+las restricciones.
+
+La vinculación por sí sola no da acceso al dispositivo. Como root, crea
+`<node-dir>/local-media` con modo 0700. Verifica de forma independiente
+la propiedad en el nodo e instala de forma atómica en ese directorio un
+archivo `<mayor>:<menor>.json` de root con modo 0600. Comprueba el UID del
+PV actual, `/proc/sys/kernel/random/boot_id`, el nombre del dispositivo en
+el núcleo y su número decimal, `blockdev --getdiskseq` y
+`blockdev --getsize64`. Este ejemplo registra un sistema de archivos
+ext4 **existente** en un dispositivo de bucle desechable.
+
+```json
+{
+  "pv_uid": "06c980e9-4347-48cf-b79b-b59b5efea7a2",
+  "boot_id": "99f62151-8047-4ed7-8c85-87f579df5a5a",
+  "path": "/dev/loop7",
+  "device": "7:7",
+  "diskseq": 43,
+  "bytes": 20971520,
+  "mode": "Filesystem",
+  "uuid": "11223344-5566-7788-99aa-bbccddeeff00",
+  "format_blank": false
+}
+```
+
+- Para `Block`, usa `mode` igual a `Block`, omite `uuid`, `format_blank` y
+  `grow_to` y deja `local.fsType` sin definir. Usa `volumeDevices` solo en
+  los contenedores que necesiten el disco. Solicita el acceso de solo lectura
+  en la fuente PVC del Pod. El agente nunca formatea ni monta un dispositivo
+  en modo de bloque.
+- Para `Filesystem`, omite `local.fsType` o usa `ext4`. Indica el UUID exacto
+  del sistema de archivos en minúsculas. El nodo necesita `wipefs` de
+  util-linux para detectar firmas. Los errores, advertencias, datos desconocidos,
+  montajes ajenos y cambios de identidad detienen la preparación. Esta ruta
+  requiere SELinux desactivado. En nodos con SELinux en modo obligatorio usa
+  el [registro de discos preformateados](runtime-integrations.md#registro-de-sistemas-de-archivos-dedicados).
+- **El primer formateo escribe todo el disco.** Solo en un disco nuevo,
+  desechable, de 16 a 256 MiB y lleno de ceros, elige un UUID nuevo y activa
+  explícitamente `format_blank` con `true`. Empieza con una solicitud con
+  escritura. El agente serializa la preparación, comprueba dos veces cada
+  byte y crea una imagen privada con `mkfs.ext4` de e2fsprogs. Reserva espacio
+  para toda la imagen en el directorio del nodo. El agente sincroniza el
+  superbloque principal al final. Si se interrumpe el proceso, examina las
+  escrituras parciales sin conexión. Nunca borres un disco desconocido para
+  forzar un reintento.
+- Mantén la asignación hasta que termine el último consumidor. Los escritores
+  simultáneos deben compartir el mismo `fsGroup`. Un lector puede usar un
+  clon de solo lectura mientras haya un escritor. Si el primer montaje es
+  de solo lectura, el escritor puede tener que esperar a que termine. Tras
+  reiniciar el proceso, el agente verifica las identidades de los montajes.
+  Tras reiniciar el nodo o reasignar el dispositivo, verifica la propiedad y
+  registra la nueva identidad antes de recrear los consumidores. Retira el
+  registro después del desmontaje. Borrarlo no revoca un contenedor activo.
+
+#### Ampliación de ext4 en línea
+
+Usa una clase ampliable `kubernetes.io/no-provisioner` y una solicitud con
+escritura `ReadWriteOnce` o `ReadWriteOncePod`. Antes del montaje, añade
+`"grow_to": 31457280` para ampliar de 20 a 30 MiB. Usa tamaños exactos en
+bytes alineados al bloque del sistema de archivos. Aumenta la solicitud de
+la PVC, amplía el **mismo** disco por separado y actualiza la capacidad del
+PV. El administrador fija `status.allocatedResources.storage` de la PVC en
+ese tamaño y `status.allocatedResourceStatuses.storage` en `NodeResizePending`.
+El nodo verifica ambos UID y el montaje, amplía ext4 en línea y comprueba
+el superbloque sincronizado antes de confirmar la capacidad. Comprueba de
+nuevo los datos y el espacio tras volver a montar. No se admite reducir el
+tamaño, ampliar volúmenes de bloque ni redimensionar el sistema de archivos
+de un directorio montado por el administrador.
 
 ### Actualizar los PV locales estáticos existentes
 

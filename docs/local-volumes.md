@@ -28,9 +28,10 @@ For an unreserved static volume, use the same `storageClassName` on the
 volume and claim. A named pool can use a `kubernetes.io/no-provisioner`
 StorageClass or have no StorageClass object. A claim with
 `storageClassName: ""` also needs a nonempty label selector. The controller
-checks access modes, requested capacity and labels against available
-filesystem volumes. It prefers the closest mode match and then the smallest
-adequate capacity. Clones, restores and externally provisioned volumes
+checks access modes, capacity, labels and volume mode. Static local
+`Block` PVs are selected separately from `Filesystem` PVs. The controller
+prefers the closest mode match and then the smallest adequate capacity.
+Clones, restores and externally provisioned volumes
 stay out of this search.
 
 With `WaitForFirstConsumer` on a `kubernetes.io/no-provisioner` class,
@@ -69,14 +70,87 @@ mount namespace. Docker and CRI daemons resolve bind paths in their own
 mount environment, so these runtimes reject these `subPath` requests
 before submitting a mount. crun also creates a missing directory
 `subPath` and preserves filesystems already mounted inside the selection.
-Static mount options, filesystem formatting, and block devices are
-unsupported. Use `Retain`
-for static backing. litek8s manages cleanup of bundled runtime volumes.
+Static mount options are unsupported. Use `Retain` for static backing.
+litek8s manages cleanup of bundled runtime volumes.
 
 When a mount uses `subPathExpr`, every referenced environment variable must
 have a nonempty value. A missing or empty value leaves the container waiting
 with `CreateContainerConfigError` so it cannot mount a broader directory.
 Use `$$(NAME)` to include the literal text `$(NAME)` in an expression.
+
+### Dedicated local devices on Linux
+
+Use a static `local` PV with `Retain`, affinity to one worker, the direct
+`/dev/<name>` of a dedicated whole disk and matching PV and PVC modes.
+Use crun on Linux with disk sequence numbers (Linux 5.16 or later).
+Reserve the disk exclusively for that PV. Never assign a boot, shared,
+partitioned or user disk. Stop automounters and exclude other writers,
+including writers to a loop device's backing file. A kernel exclusive
+open cannot fence every outside write. Privileged containers can already
+access host devices and bypass device restrictions.
+
+Binding alone grants no device access. As root, create
+`<node-dir>/local-media` with mode 0700. Verify ownership independently
+on the worker, then atomically install a root-owned, mode 0600 file named
+`<major>:<minor>.json` in that directory. Match the live PV UID,
+`/proc/sys/kernel/random/boot_id`, the kernel device name and decimal
+device number, `blockdev --getdiskseq` and `blockdev --getsize64`.
+For example, a registration for an **existing** ext4 filesystem on
+a disposable loop could look like this.
+
+```json
+{
+  "pv_uid": "06c980e9-4347-48cf-b79b-b59b5efea7a2",
+  "boot_id": "99f62151-8047-4ed7-8c85-87f579df5a5a",
+  "path": "/dev/loop7",
+  "device": "7:7",
+  "diskseq": 43,
+  "bytes": 20971520,
+  "mode": "Filesystem",
+  "uuid": "11223344-5566-7788-99aa-bbccddeeff00",
+  "format_blank": false
+}
+```
+
+- For `Block`, set `mode` to `Block`, omit `uuid`, `format_blank` and
+  `grow_to`, and leave `local.fsType` unset. Use `volumeDevices` only in
+  containers that need the disk. Request read-only access on the Pod's
+  PVC source. The agent never formats or mounts a raw device.
+- For `Filesystem`, omit `local.fsType` or use `ext4`. Supply the exact
+  lowercase filesystem UUID. The worker needs util-linux `wipefs` to
+  inspect signatures. Failed probes, warnings, unknown data, competing
+  mounts and identity changes stop preparation. This path requires
+  SELinux to be disabled. On enforcing workers use the separate
+  [preformatted registry](runtime-integrations.md#register-dedicated-filesystems).
+- **First format writes the entire disk.** Only on a newly allocated,
+  disposable, all-zero 16–256 MiB disk, choose a fresh UUID and explicitly
+  set `format_blank` to `true`. Start with a writable claim. The agent
+  serializes preparation, checks every byte twice and builds a private
+  image with `mkfs.ext4` from e2fsprogs. Allow space for the full image
+  under the node directory. The agent syncs the primary superblock last.
+  Inspect partial writes offline if preparation stops. Never erase an
+  unrecognized disk to force a retry.
+- Keep the assignment unchanged until the last consumer exits. Concurrent
+  writers should use the same `fsGroup`. A reader can join a writer through
+  a read-only clone. A writer may have to wait for a read-only first mount
+  to exit. After a process restart the agent verifies recorded mount identities.
+  After a host reboot or loop reassignment recheck ownership and register
+  the new identity before recreating consumers. Remove the record only
+  after teardown. Deleting it cannot revoke a running container.
+
+#### Online ext4 growth
+
+Use an expandable `kubernetes.io/no-provisioner` class and a writable
+`ReadWriteOnce` or `ReadWriteOncePod` claim. Before mounting, add
+`"grow_to": 31457280` for a planned increase from 20 to 30 MiB. Use exact
+byte sizes aligned to the filesystem block size. Increase the PVC request,
+extend the **same** backing disk out of band and update the PV capacity.
+The administrator sets PVC `status.allocatedResources.storage` to that size
+and `status.allocatedResourceStatuses.storage` to `NodeResizePending`.
+The worker checks both UIDs and the mount, grows ext4 online and verifies
+the synced superblock before acknowledging capacity. Check the data and
+available space again after remount. Shrink, raw expansion and resizing
+a filesystem behind an administrator-mounted directory are unsupported.
 
 ### Upgrading existing static local PVs
 

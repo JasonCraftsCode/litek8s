@@ -228,7 +228,7 @@ a record does not revoke a running mount.
   In `local-devices`, record the direct path and filesystem UUID from
   `blkid`, for example
   `{"path":"/dev/vdc","uuid":"11223344-5566-7788-99aa-bbccddeeff00"}`.
-  The agent never formats a disk. It rejects a busy device or UUID mismatch.
+  This registry never authorizes [formatting](local-volumes.md#dedicated-local-devices-on-linux). It rejects a busy device or UUID mismatch.
 * For a pre-attached iSCSI filesystem, use a single IPv4 portal, one LUN,
   `ReadWriteOncePod`, `Retain` and an ext4-compatible filesystem. Install
   `iscsi-initiator-utils` on Fedora. The administrator owns authentication,
