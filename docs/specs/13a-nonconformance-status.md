@@ -6822,8 +6822,19 @@ The privileged lifecycle control passed on both protocols after the
 fixture enabled v4.0 and retried mountd. It detached and repinned the
 real slot. All 19 subPath unit tests passed. The first NFS run passed
 12/13. The teardown test observed a busy lock after dropping its handle.
-Three parallel reruns and one serial rerun passed unchanged. The cause
-remains unconfirmed. No control or rerun earned new credit.
+Three parallel reruns and one serial rerun passed unchanged. No control
+or rerun earned new credit.
+
+**Teardown test follow-up.** A controlled fork on macOS reproduced the
+busy lock. A child can inherit the descriptor until exec, so closing the
+parent's handle need not release the lock. The original run did not trace
+which process held it. In `38000115` the test keeps a duplicate to model
+the mount helper, checks for `WouldBlock`, then explicitly unlocks the
+duplicate. It still checks that cleanup waits for confirmed container
+removal. Production locking and cleanup are unchanged. Fedora passed
+13 NFS and 19 subPath tests. All 100 parallel runs of the NFS suite
+passed (1,300 checks including 100 runs of the teardown test), without
+retries or skips.
 
 | Linux amd64 | SHA-256 |
 | --- | --- |

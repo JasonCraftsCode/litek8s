@@ -7301,8 +7301,21 @@ El control privilegiado pasó con ambos protocolos tras habilitar v4.0 y
 reintentar mountd. Desmontó y volvió a fijar el bind real. Pasaron las 19
 pruebas de subPath. En la primera ejecución de NFS pasaron 12/13. La prueba
 de limpieza detectó un bloqueo ocupado tras cerrar el descriptor. Pasaron
-tres repeticiones en paralelo y una en serie sin cambios. La causa sigue
-sin confirmarse. Los controles y repeticiones no suman éxitos nuevos.
+tres repeticiones en paralelo y una en serie sin cambios. Los controles
+y repeticiones no suman éxitos nuevos.
+
+**Seguimiento de la prueba de limpieza.** Un fork controlado en macOS
+reprodujo el bloqueo ocupado. Un proceso hijo puede heredar el descriptor
+hasta exec, por lo que cerrar el descriptor del padre no siempre libera
+el bloqueo. La ejecución original no identificó qué proceso lo retenía.
+En `38000115` la prueba conserva un duplicado para simular el auxiliar de
+montaje, comprueba que recibe `WouldBlock` y libera explícitamente el
+bloqueo mediante el duplicado. Sigue comprobando que la limpieza espere
+a que se confirme la retirada de los contenedores. El bloqueo y la
+limpieza en producción siguen igual. En Fedora pasaron 13 pruebas de
+NFS y 19 de subPath. Pasaron las 100 ejecuciones en paralelo del conjunto
+de NFS (1.300 comprobaciones, incluidas 100 de limpieza), sin reintentos
+ni omisiones.
 
 | Linux amd64 | SHA-256 |
 | --- | --- |
