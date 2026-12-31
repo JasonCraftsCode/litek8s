@@ -627,9 +627,22 @@ fn nfs_teardown_obeys_busy_and_retained_consumers() -> Result<()> {
     fs::create_dir_all(base.join("data/mount"))?;
     let lock = File::open(&base)?;
     lock.try_lock()?;
-    assert!(super::remove_pod_dir(&pod, false, true).is_err());
+    // Model the descriptor passed to mount.nfs surviving the publisher.
+    let helper = lock.try_clone()?;
     drop(lock);
-    assert!(super::remove_pod_dir(&pod, false, false).is_err());
+    let busy = super::remove_pod_dir(&pod, false, true).unwrap_err();
+    assert!(
+        matches!(
+            busy.downcast_ref::<std::fs::TryLockError>(),
+            Some(std::fs::TryLockError::WouldBlock)
+        ),
+        "{busy:#}"
+    );
+    // A parallel fork can also hold a copy until exec. End the simulated
+    // publication explicitly instead of relying on the last close.
+    helper.unlock()?;
+    let retained = super::remove_pod_dir(&pod, false, false).unwrap_err();
+    assert_eq!(retained.to_string(), "NFS export still in use");
     assert!(base.exists());
     super::remove_pod_dir(&pod, false, true)?;
     assert!(!pod.exists());
