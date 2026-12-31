@@ -6916,8 +6916,8 @@ These figures span revisions. No full sweep ran.
 | Legacy, unconditional skip or removed API | 15 |
 | **Total** | **1,777** |
 
-Of the 1,094 scope decisions, 1,091 remain confirmed. The active reviews cover
-2 NFS cases and
+Of the 1,094 scope decisions, 1,046 remain confirmed. The 48 active reviews cover
+45 native local PV cases, 2 NFS cases and
 [1011](#device-cleanup-under-partial-failure) pending an
 independent reservation that survives force-deletion.
 
@@ -6934,7 +6934,7 @@ all 159 cached reports. These checks do not certify the release build.
 | Review | 0 | 1,026 | 1,026 |
 
 Of 1,219 reopened cases, 303 have new passes (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones, 29 E-SEL, 1 E-CSI-CRI, 4 E-CSI-restart, 28 E-local-restart, 8 E-NFS-restart, 4 E-iSCSI-restart, 11 E-SEL-metrics, 3 E-SEL-status, 102 native NFS).
-One of 31 P0 failures remains under review. All 23 previously open B18
+Eight of 31 P0 failures remain under review, including 2609–2615. All 23 previously open B18
 cases have verified bundled passes on `300eaf6d`.
 
 **Next batch.** Recheck 1073 and 1074 if the upstream expectation changes or an actual client blocks runtime removal. Keep 1011 failed pending independent device ownership. On the release build repeat 1192 and 1193 for earlier instability and 992 and 994 after the DRA cleanup changes.

@@ -25,7 +25,7 @@ class RegressionReview(unittest.TestCase):
         active = export()
         confirmed = export("confirmed")
         self.assertEqual(set(confirmed.values()), {"confirmed"})
-        self.assertEqual(len(confirmed), 1091)
+        self.assertEqual(len(confirmed), 1046)
         self.assertTrue({"224", "225", "312", "313", "314", "327", "334", "336", "337", "340", "426", "433", "470"} <= confirmed.keys())
         self.assertTrue({"429", "559", "1176", "1178", "1179", "1180", "1181"} <= confirmed.keys())
         self.assertIn("1011", active)
@@ -73,13 +73,21 @@ class RegressionReview(unittest.TestCase):
         self.assertNotIn("1137", confirmed)
         self.assertTrue({"1250", "1251", "1252", "1253", "1254", "1362", "1875", "1886", "2308"} <= confirmed.keys())
         self.assertIn("1971", confirmed)
+        local = [r for r in queue if r["area"] == "Local volumes"]
+        raw = {2013, 2014, 2015, 2020, 2022, 2025, 2026, 2027, 2595, 2596, 2600, 2601}
+        blank = {*range(2028, 2050), 2054, 2059, 2061, *range(2609, 2616)}
+        self.assertEqual(len(local), 45)
+        self.assertEqual({r["id"] for r in local}, raw | blank | {2585})
+        self.assertEqual(sum(r["priority"] == "P0" for r in local), 34)
+        self.assertEqual({r["id"] for r in local if r["assessed"] == "failed"}, set(range(2609, 2616)))
+        self.assertEqual({r["review_state"] for r in local}, {"active"})
         nfs = [r for r in queue if r["area"] == "NFS"]
         self.assertEqual(len(nfs), 104)
         self.assertEqual(sum(r["priority"] == "P0" for r in nfs), 49)
-        self.assertEqual({str(r["id"]) for r in nfs if r["review_state"] == "active"}, set(active) - {"1011"})
+        self.assertEqual({str(r["id"]) for r in nfs if r["review_state"] == "active"}, set(active) - {"1011"} - {str(r["id"]) for r in local})
         self.assertEqual({r["id"] for r in nfs if r["assessed"] == "failed"}, {1073, 1074, 1533})
         self.assertTrue({"2328", "2391", "2577"}.isdisjoint(confirmed))
-        self.assertTrue({str(i) for i in range(2609, 2616)} <= confirmed.keys())
+        self.assertTrue({str(i) for i in range(2609, 2616)} <= active.keys())
         self.assertEqual(set(active.values()), {"active"})
         self.assertTrue(confirmed.keys().isdisjoint(active))
         self.assertEqual(active | confirmed, export("all"))

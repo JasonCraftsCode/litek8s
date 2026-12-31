@@ -7402,8 +7402,8 @@ Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 | Legado, omisión incondicional o API retirada | 15 |
 | **Total** | **1.777** |
 
-De las 1.094 decisiones de alcance, 1.091 siguen confirmadas. Continúan en revisión
-2 casos NFS y el
+De las 1.094 decisiones de alcance, 1.046 siguen confirmadas. Continúan en revisión
+45 casos de PV locales nativos, 2 casos NFS y el
 [1011](#limpieza-de-dispositivos-ante-fallos-parciales), pendiente de que
 una reserva independiente sobreviva a la eliminación forzada.
 
@@ -7421,7 +7421,7 @@ Estas comprobaciones no certifican la versión final.
 | Revisión | 0 | 1.026 | 1.026 |
 
 De los 1.219 casos reabiertos, 303 tienen nuevos éxitos (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones, 29 E-SEL, 1 E-CSI-CRI, 4 E-CSI-restart, 28 E-local-restart, 8 E-NFS-restart, 4 E-iSCSI-restart, 11 E-SEL-metrics, 3 E-SEL-status, 102 de NFS nativo).
-Sigue en revisión uno de los 31 fallos P0. Los 23 casos B18 previamente
+Siguen en revisión ocho de los 31 fallos P0, incluidos 2609–2615. Los 23 casos B18 previamente
 abiertos cuentan con éxitos integrados verificados en `300eaf6d`.
 
 **Siguiente lote.** Revisar 1073 y 1074 si cambia la expectativa de la prueba original o un cliente real bloquea la retirada de contenedores. Mantener el fallo de 1011 hasta independizar la reserva del dispositivo. Repetir 1192 y 1193 por su inestabilidad anterior y 992 y 994 tras los cambios de limpieza de DRA en la compilación final.
