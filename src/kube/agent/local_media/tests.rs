@@ -229,6 +229,9 @@ async fn filesystem_refusals() -> Result<()> {
         assert!(
             filesystem::publish(&disk.pod("one"), "data", "pv", path, false, None, cancel).is_err()
         );
+        let (preparing, _, _) = assigned(&disk.pod("one"), "pv", path, "Filesystem")?;
+        assert!(disk.mount("two", false).is_err());
+        drop(preparing);
         let busy = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_EXCL)
@@ -245,6 +248,23 @@ async fn filesystem_refusals() -> Result<()> {
         file.read_exact_at(&mut data, 0)?;
         assert!(data[..offset as usize].iter().all(|&v| v == 0));
         assert_eq!(&data[offset as usize..], b"preserved");
+
+        // A loop without partition scanning still has a detectable table.
+        // Use an MBR with one Linux partition starting at sector 2048.
+        let mut mbr = [0u8; 512];
+        mbr[450] = 0x83;
+        mbr[454..458].copy_from_slice(&2048u32.to_le_bytes());
+        mbr[458..462].copy_from_slice(&4096u32.to_le_bytes());
+        mbr[510..].copy_from_slice(&[0x55, 0xaa]);
+        disk.verify_owner()?;
+        file.write_all_at(&mbr, 0)?;
+        file.sync_all()?;
+        let error = disk.mount("one", false).unwrap_err();
+        assert!(error.to_string().contains("foreign or ambiguous"), "{error:#}");
+        data[..512].copy_from_slice(&mbr);
+        let mut after = vec![0; data.len()];
+        file.read_exact_at(&mut after, 0)?;
+        assert!(after == data);
         Ok(())
     })
     .await?
