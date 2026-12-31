@@ -20,6 +20,7 @@ pub(super) const MOUNTINFO: &str = "/proc/thread-self/mountinfo";
 
 // CSI uses the literal Pod volume name. '~' is not a valid name character,
 // so native subPaths can share the Pod's slot root without sharing teardown.
+pub(super) const MEDIA_PREFIX: &str = "local~";
 pub(super) const NFS_PREFIX: &str = "nfs~";
 
 type MakeDirectory = fn(&File, &OsStr, libc::mode_t) -> io::Result<()>;

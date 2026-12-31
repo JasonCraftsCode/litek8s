@@ -12,11 +12,11 @@ use std::path::Path;
 use anyhow::{Context, Result, ensure};
 
 use super::super::mount_slot::{
-    MOUNTINFO, NFS_PREFIX, directory_mode, is_mounted, open_beneath, open_publish_root,
+    MOUNTINFO, MEDIA_PREFIX, NFS_PREFIX, directory_mode, is_mounted, open_beneath, open_publish_root,
     pin_subpath, publish_mount_id, remove_slot, unmount,
 };
 
-pub(super) fn prepare(published: &Path, relative: &Path, target: &Path, read_only: bool) -> Result<()> {
+pub(in crate::kube::agent) fn prepare(published: &Path, relative: &Path, target: &Path, read_only: bool) -> Result<()> {
     pin_subpath(published, relative, target, read_only, mkdir_with_mode)
 }
 
@@ -261,7 +261,7 @@ fn cleanup_dir(dir: &Path, mounts: &[u8], depth: usize) -> Result<()> {
     let mut shared = false;
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        if depth == 3 && entry.file_name().as_bytes().starts_with(NFS_PREFIX.as_bytes()) {
+        if depth == 3 && [NFS_PREFIX, MEDIA_PREFIX].iter().any(|prefix| entry.file_name().as_bytes().starts_with(prefix.as_bytes())) {
             // The native publisher checks its own mount identity under its
             // Pod lock. Even a stat of one of its binds can wait for RPC.
             shared = true;
@@ -418,10 +418,12 @@ mod tests {
         let root = dir.path().join("volume-subpaths");
         let native = root.join("nfs~data/app/0");
         fs::create_dir_all(&native)?;
+        fs::create_dir_all(root.join("local~data/app/0"))?;
         fs::create_dir_all(root.join("nfs-data/app/0"))?;
         cleanup(&root)?;
         cleanup(&root)?;
         assert!(native.is_dir());
+        assert!(root.join("local~data/app/0").is_dir());
         assert!(!root.join("nfs-data").exists());
         Ok(())
     }

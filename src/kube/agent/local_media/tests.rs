@@ -217,6 +217,22 @@ async fn filesystem_lifecycle() -> Result<()> {
         let one = disk.mount("one", false)?;
         fs::write(one.target.join("data"), b"local")?;
         assert_eq!(one.target.metadata()?.gid(), 123);
+        let slot = one.pin("reader", 0, "data")?;
+        assert_eq!(
+            slot,
+            disk.pod("one").join("volume-subpaths/local~data/reader/0")
+        );
+        assert_eq!(fs::read(&slot)?, b"local");
+        assert_eq!(one.pin("reader", 0, "data")?, slot);
+        assert!(one.pin("../escape", 0, "data").is_err());
+        assert!(one.pin("reader", 1, "../escape").is_err());
+        // Lose only the staging bind. A retry must never use the placeholder.
+        super::super::mount_slot::unmount(&slot)?;
+        assert_eq!(fs::read(&slot)?, b"");
+        assert_eq!(one.pin("reader", 0, "data")?, slot);
+        assert_eq!(fs::read(&slot)?, b"local");
+        let nested = one.pin("writer", 1, "nested/path")?;
+        fs::write(nested.join("retained"), b"data")?;
         if super::super::selinux::enabled() {
             let error = disk.mount_level("conflict", false, "s0:c2,c3").unwrap_err();
             assert!(
@@ -228,6 +244,10 @@ async fn filesystem_lifecycle() -> Result<()> {
         assert_eq!(fs::read(two.target.join("data"))?, b"local");
         let reader = disk.mount("reader", true)?;
         assert_eq!(fs::read(reader.target.join("data"))?, b"local");
+        assert!(reader.pin("reader", 0, "missing").is_err());
+        let shared = reader.pin("reader", 0, "data")?;
+        assert_eq!(fs::read(&shared)?, b"local");
+        assert!(fs::write(shared, b"bad").is_err());
         assert_eq!(
             fs::write(reader.target.join("data"), b"bad")
                 .unwrap_err()
@@ -239,8 +259,13 @@ async fn filesystem_lifecycle() -> Result<()> {
         drop(one);
         let recovered = disk.mount("one", false)?;
         assert_eq!(recovered.target.metadata()?.dev(), first);
+        assert_eq!(recovered.pin("reader", 0, "data")?, slot);
+        assert!(super::super::remove_pod_dir(&disk.pod("one"), false, false).is_err());
+        assert_eq!(fs::read(&slot)?, b"local");
         filesystem::unpublish(&disk.pod("one"))?;
         assert!(recovered.verify(&disk.assignment.path).is_err());
+        assert!(!slot.try_exists()? && !nested.try_exists()?);
+        assert_eq!(fs::read(two.target.join("nested/path/retained"))?, b"data");
         assert_eq!(fs::read(two.target.join("data"))?, b"local");
         filesystem::unpublish(&disk.pod("two"))?;
         filesystem::unpublish(&disk.pod("two"))?;

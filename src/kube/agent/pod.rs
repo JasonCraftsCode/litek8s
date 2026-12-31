@@ -3893,10 +3893,15 @@ impl<R: PodRuntime> Worker<R> {
                 }
                 #[cfg(target_os = "linux")]
                 Prepared::Media { publication, .. } => {
-                    publication.verify(publication.identity().0).map_err(|e| format!("{e:#}"))?;
+                    let path = if sub.is_empty() {
+                        publication.verify(publication.identity().0).map_err(|e| format!("{e:#}"))?;
+                        publication.target.clone()
+                    } else {
+                        publication.pin(&c.name, index, &sub).map_err(|e| subpath_error(&e))?
+                    };
                     MountSource::LocalMedia {
-                        path: publication.target.to_str().ok_or("non-UTF8 local mount")?.to_owned(),
-                        subpath: (!sub.is_empty()).then_some(sub),
+                        path: path.to_str().ok_or("non-UTF8 local mount")?.to_owned(),
+                        subpath: None,
                     }
                 }
                 #[cfg(target_os = "linux")]

@@ -8,6 +8,8 @@ use super::super::{
 use super::*;
 use tokio::sync::watch;
 
+mod subpath;
+
 const SLOTS: &str = "media-volumes";
 
 fn fd_path(file: &File) -> String {
@@ -224,6 +226,11 @@ impl Intent {
             let relative = target
                 .strip_prefix(pods)
                 .context("local device mounted outside agent")?;
+            // A bind alone cannot authorize sharing or formatting. An
+            // exclusive open also rejects a disk with only stale binds.
+            if subpath::is_slot(relative) {
+                continue;
+            }
             let parts: Vec<_> = relative.iter().collect();
             ensure!(
                 parts.len() == 4 && parts[1] == SLOTS && parts[3] == "mount",
@@ -398,7 +405,9 @@ pub(in crate::kube::agent) fn unpublish(pod: &Path) -> Result<()> {
         let entry = entry?;
         ensure!(entry.file_type()?.is_dir(), "invalid local volume slot");
         let target = entry.path().join("mount");
-        if mount_slot::is_mounted(&fs::read(mount_slot::MOUNTINFO)?, &target) {
+        let table = fs::read(mount_slot::MOUNTINFO)?;
+        subpath::detach(&target, &table)?;
+        if mount_slot::is_mounted(&table, &target) {
             read_intent(&target)?.root(&target)?;
             super::super::crun::sys::unmount_image_volume(&target)?;
         }
