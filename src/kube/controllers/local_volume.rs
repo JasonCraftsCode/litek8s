@@ -630,6 +630,12 @@ pub(crate) fn bound_to(pv: &Value, claim: &Value) -> bool {
         && ((filesystem(claim) && filesystem(pv)) || prebound_block(pv, claim))
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn publishable_block(pv: &Value, claim: &Value) -> bool {
+    local_block(pv) && bound_to(pv, claim) && !recorded_volume_uid(claim).is_empty()
+        && (!util::is_deleting(claim) || has_finalizer(claim, CLAIM_PROTECTION))
+}
+
 pub(crate) fn mountable(pv: &Value, claim: &Value) -> bool {
     filesystem(claim)
         && bound_to(pv, claim)

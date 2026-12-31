@@ -84,7 +84,7 @@ fn openapi(out_dir: &Path) {
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(litek8s_pgo_training)");
-    println!("cargo:rustc-check-cfg=cfg(litek8s_fixture, values(\"mounts\", \"etcd\", \"nfs\"))");
+    println!("cargo:rustc-check-cfg=cfg(litek8s_fixture, values(\"mounts\", \"etcd\", \"nfs\", \"local-media\"))");
     version();
     println!("cargo:rerun-if-env-changed=LITEK8S_ORDER_PROFILE");
     if std::env::var_os("LITEK8S_ORDER_PROFILE").is_some() {

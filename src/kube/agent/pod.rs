@@ -3132,6 +3132,8 @@ impl<R: PodRuntime> Worker<R> {
                     Prepared::Device { publication, claim } => json!(["device", publication.identity(), claim.pv_uid, claim.read_only]),
                     Prepared::Static { path, host_path_type, claim, .. } => json!(["static", path, host_path_type, claim.read_only]),
                     Prepared::Csi { path, read_only, .. } => json!(["csi", path.to_string_lossy(), read_only]),
+                    #[cfg(target_os = "linux")]
+                    Prepared::LocalBlock { raw, claim } => json!(["local-block", raw.identity(), claim.pv_uid, claim.read_only]),
                     Prepared::CsiBlock { path, read_only, .. } => json!(["csi-block", path.to_string_lossy(), read_only]),
                     _ => return None,
                 };
@@ -3922,6 +3924,8 @@ impl<R: PodRuntime> Worker<R> {
                     };
                     MountSource::Bind(path.to_string_lossy().into_owned())
                 }
+                #[cfg(target_os = "linux")]
+                Prepared::LocalBlock { .. } => return Err(format!("block volume {vname:?} requires volumeDevices")),
                 Prepared::CsiBlock { .. } => {
                     return Err(format!("block volume {vname:?} requires volumeDevices"));
                 }

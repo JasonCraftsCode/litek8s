@@ -14,6 +14,13 @@ case ${1:-} in
             kube::agent::csi::subpath::tests::csi_subpath_bind_pins_inode_and_cleans_up
         )
         ;;
+    local-media)
+        [[ $(uname -s) == Linux ]] || { echo "Local media tests require Linux" >&2; exit 1; }
+        : "${LITEK8S_MEDIA_SCRATCH:?Set the disposable guest scratch mount}"
+        if ((EUID != 0)); then runner=(sudo -n); fi
+        runner+=(unshare --mount --propagation private env "LITEK8S_MEDIA_SCRATCH=$LITEK8S_MEDIA_SCRATCH")
+        tests=(kube::agent::local_media::tests::raw_lifecycle)
+        ;;
     nfs)
         [[ $(uname -s) == Linux ]] || { echo "NFS tests require Linux" >&2; exit 1; }
         : "${LITEK8S_NFS_SERVER:?Set the disposable server IPv4 address}"
@@ -32,7 +39,7 @@ case ${1:-} in
             kube::etcd::migration::tests::rewrite_reports_an_oversized_event_pair_without_changing_either_row
         )
         ;;
-    *) echo "usage: $0 mounts|nfs|etcd" >&2; exit 2 ;;
+    *) echo "usage: $0 mounts|local-media|nfs|etcd" >&2; exit 2 ;;
 esac
 
 # Pass --cfg to this test crate only, without rebuilding its dependencies.

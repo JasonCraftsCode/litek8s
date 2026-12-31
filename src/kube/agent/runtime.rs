@@ -199,9 +199,13 @@ pub struct MountSpec {
     pub propagation: Propagation,
 }
 
-/// A CSI block device published for one of the container's volumeDevices.
+/// A block device published for one of the container's volumeDevices.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct BlockDeviceSpec {
+    /// Native crun gets device numbers from the pinned descriptor.
+    #[cfg(target_os = "linux")]
+    #[serde(skip)]
+    pub(super) pinned: Option<std::sync::Arc<std::fs::File>>,
     pub source: std::path::PathBuf,
     pub target: String,
     pub read_only: bool,

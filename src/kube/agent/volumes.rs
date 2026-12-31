@@ -57,6 +57,8 @@ pub(crate) enum Prepared {
         claim: Option<ClaimMount>,
         republish_at: Option<Instant>,
     },
+    #[cfg(target_os = "linux")]
+    LocalBlock { raw: super::local_media::Raw, claim: ClaimMount },
     CsiBlock {
         path: PathBuf,
         read_only: bool,
@@ -99,13 +101,21 @@ pub(super) fn block_devices(
         {
             return Err(format!("duplicate volume device path {}", target.display()));
         }
-        let Some(Prepared::CsiBlock { path, read_only, .. }) = volumes.and_then(|v| v.get(name)) else {
-            return Err(format!("volumeDevice {name:?} requires a CSI block volume"));
+        let prepared = volumes.and_then(|v| v.get(name));
+        let (source, read_only) = match prepared {
+            Some(Prepared::CsiBlock { path, read_only, .. }) => (path.clone(), *read_only),
+            #[cfg(target_os = "linux")]
+            Some(Prepared::LocalBlock { raw, claim }) => (raw.identity().0.to_owned(), claim.read_only),
+            _ => return Err(format!("volumeDevice {name:?} requires a block volume")),
         };
         devices.push(BlockDeviceSpec {
-            source: path.clone(),
+            #[cfg(target_os = "linux")]
+            pinned: match prepared {
+                Some(Prepared::LocalBlock { raw, .. }) => Some(raw.file.clone()),
+                _ => None,
+            },
+            source, read_only,
             target: target.to_string_lossy().into_owned(),
-            read_only: *read_only,
         });
     }
     Ok(devices)
@@ -126,7 +136,7 @@ impl Prepared {
         match self {
             Self::Named { claim, .. } | Self::Csi { claim, .. } | Self::CsiBlock { claim, .. } => claim.as_ref(),
             #[cfg(target_os = "linux")]
-            Self::Device { claim, .. } => Some(claim),
+            Self::Device { claim, .. } | Self::LocalBlock { claim, .. } => Some(claim),
             #[cfg(target_os = "linux")]
             Self::Nfs { claim, .. } => claim.as_ref(),
             Self::Static { claim, .. } => Some(claim),
@@ -336,6 +346,16 @@ pub(super) fn image_volumes(pod: &Value) -> impl Iterator<Item = (&str, &Value)>
 
 fn s<'a>(v: &'a Value, ptr: &str) -> &'a str {
     v.pointer(ptr).and_then(Value::as_str).unwrap_or_default()
+}
+
+#[cfg(target_os = "linux")]
+fn local_block_source<'a>(pv: &'a Value, pvc: &Value, node: &Value) -> Result<&'a Path, String> {
+    if !local_volume::publishable_block(pv, pvc)
+        || !scheduler::volume_fits_node(pv, node)
+    {
+        return Err("local block binding or node identity changed".into());
+    }
+    Ok(Path::new(s(pv, "/spec/local/path")))
 }
 
 fn local_mount_source<'a>(pv: &'a Value, pvc: &Value, node: &Value) -> Result<Backing<'a>, String> {
@@ -667,6 +687,12 @@ impl<R: PodRuntime> Agent<R> {
             return self.validate_csi_binding(s(pod, "/metadata/namespace"), &claim.name, &pvc, &pv).await;
         }
         let node = self.current_volume_node().await?;
+        #[cfg(target_os = "linux")]
+        if let Prepared::LocalBlock { raw, .. } = prepared {
+            let path = local_block_source(&pv, &pvc, &node)?;
+            let dir = self.config().root_dir.join("pods").join(util::uid(pod));
+            return raw.verify(&dir, &claim.pv_uid, path).map_err(|e| format!("{e:#}"));
+        }
         let source = local_mount_source(&pv, &pvc, &node)?;
         match (prepared, source) {
             #[cfg(target_os = "linux")]
@@ -701,7 +727,12 @@ impl<R: PodRuntime> Agent<R> {
     /// or setup fails, and let pod teardown retire any previous CSI mounts.
     pub(super) async fn refresh_claim_mount(&self, pod: &Value, name: &str, prepared: &mut Prepared, microvm: bool) -> Result<(), String> {
         if prepared.claim().is_some() {
-            let mode = if matches!(prepared, Prepared::CsiBlock { .. }) { "Block" } else { "Filesystem" };
+            let mode = match prepared {
+                Prepared::CsiBlock { .. } => "Block",
+                #[cfg(target_os = "linux")]
+                Prepared::LocalBlock { .. } => "Block",
+                _ => "Filesystem",
+            };
             check_volume_mode(pod, name, mode)?;
         }
         if microvm && prepared.claim().is_some() && !matches!(prepared, Prepared::Named { .. }) {
@@ -836,11 +867,6 @@ impl<R: PodRuntime> Agent<R> {
         let capacity = pv_obj.pointer("/spec/capacity/storage").and_then(Value::as_str).and_then(crate::kube::quantity::parse_units);
         let read_only = volume.pointer("/persistentVolumeClaim/readOnly").and_then(Value::as_bool) == Some(true);
         let block = csi::volume_mode(&pv_obj) == "Block";
-        if !has_csi && (block || csi::volume_mode(&pvc) == "Block") {
-            self.pod_event(ns, s(pod, "/metadata/name"), uid, "Warning", "FailedMount",
-                "Unable to attach or mount volumes: raw block volumes require a CSI driver".into()).await;
-            return Err(format!("raw block volume {pv:?} requires a CSI driver"));
-        }
         let mut binding = ClaimMount {
             name: claim.to_string(), claim_uid: s(&pvc, "/metadata/uid").to_string(),
             pv_uid: s(&pv_obj, "/metadata/uid").to_string(), read_only, csi_source: None,
@@ -884,6 +910,20 @@ impl<R: PodRuntime> Agent<R> {
                 Prepared::Csi { path, read_only, claim: Some(binding), republish_at: next_republish(&inputs) }
             };
             return Ok(prepared);
+        }
+        if block || csi::volume_mode(&pvc) == "Block" {
+            #[cfg(target_os = "linux")]
+            if self.runtime().scheme() == "crun" && pv_obj["spec"]["local"].is_object() {
+                let path = local_block_source(&pv_obj, &pvc, &self.current_volume_node().await?)?.to_owned();
+                let dir = self.config().root_dir.join("pods").join(uid);
+                let pv_uid = binding.pv_uid.clone();
+                let raw = tokio::task::spawn_blocking(move || super::local_media::Raw::open(&dir, &pv_uid, &path))
+                    .await.map_err(|e| e.to_string())?.map_err(|e| format!("{e:#}"))?;
+                return Ok(Prepared::LocalBlock { raw, claim: binding });
+            }
+            self.pod_event(ns, s(pod, "/metadata/name"), uid, "Warning", "FailedMount",
+                "Unable to attach or mount volumes: raw block volumes require a registered crun device or CSI".into()).await;
+            return Err(format!("raw block volume {pv:?} requires a CSI driver or a registered local crun device"));
         }
         let volume_node = self.current_volume_node().await?;
         let backing = local_mount_source(&pv_obj, &pvc, &volume_node)?;

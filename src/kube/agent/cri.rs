@@ -2102,6 +2102,8 @@ mod observed_state_tests {
                 permissions: "rw".into(),
             }],
             block_devices: vec![runtime::BlockDeviceSpec {
+                #[cfg(target_os = "linux")]
+                pinned: None,
                 source: "/csi/block".into(),
                 target: target.clone(),
                 read_only: true,

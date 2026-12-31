@@ -724,6 +724,12 @@ fn config_with_oom_policy(p: &BundleParams, can_lower: impl FnOnce() -> bool) ->
         }
     }
     for device in &spec.block_devices {
+        #[cfg(target_os = "linux")]
+        let meta = match &device.pinned {
+            Some(file) => file.metadata()?,
+            None => block_device_metadata(&device.source)?,
+        };
+        #[cfg(not(target_os = "linux"))]
         let meta = block_device_metadata(&device.source)?;
         let node = device_node(&device.target, "b", &meta);
         add_block_device(&mut linux, node, device.permissions(), spec.privileged);

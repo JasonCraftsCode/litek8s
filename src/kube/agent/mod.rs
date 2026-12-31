@@ -36,6 +36,8 @@ mod kubelet;
 #[cfg(target_os = "linux")]
 mod local_device;
 #[cfg(target_os = "linux")]
+mod local_media;
+#[cfg(target_os = "linux")]
 mod mount_slot;
 #[cfg(target_os = "linux")]
 mod nfs;
