@@ -6583,6 +6583,17 @@ moves its original reason and source to the replay table. The
 [attempt log](../../compat/nonconformance-nfs-attempts-v1.37.3.csv)
 records each result, worker digest, JUnit hash and both exit codes.
 
+The [NFS replay plan](13a-nfs-plan-v1.37.3.csv) lists the 102 verified
+IDs in steps E98–E120. Match each step to its [fixture](13a-nfs-fixtures-v1.37.3.csv)
+by `config`. Base B is the [small-host fixture](../../CONTRIBUTING.md#small-host-fixture).
+These extracts cover only NFS. The review tool's `--plan` option requires
+the full 2,744-case plan.
+
+| Date and revisions | Moved from review | Cumulative passes | Cases still open at that point |
+| --- | --- | ---: | --- |
+| 2026-12-30 · `f34ad272`, `97a4afd5`, `45109dc1`, `dc769176`, `f88cfe44` | H01, H03 → E98–E118 | 100 | 1073, 1074, 2343, 2406 |
+| 2026-12-30 · `4f7946ef` / `e07c63a3` | H01 → E119–E120 | 102 | 1073, 1074 |
+
 **Linux arm64, 2026-12-30.** 34 distinct passes (9 P0), three failures
 and 67 unrun. No selected skip. There were 45 case executions in 18
 driver runs. Six failed executions include the earlier attempts at 1533

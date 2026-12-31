@@ -7043,6 +7043,18 @@ El [registro de intentos](../../../compat/nonconformance-nfs-attempts-v1.37.3.cs
 incluye los resultados, los hashes del binario y de JUnit y ambos códigos
 de salida.
 
+El [plan de repetición de NFS](../../specs/13a-nfs-plan-v1.37.3.csv)
+enumera los 102 ID verificados en los pasos E98–E120. Busca el
+[entorno](../../specs/13a-nfs-fixtures-v1.37.3.csv) de cada paso por
+`config`. La base B es el [entorno de recursos reducidos](../contributing.md#nodos-pequeños).
+Estos extractos solo cubren NFS. La opción `--plan` de la herramienta
+de revisión requiere el plan completo de 2.744 casos.
+
+| Fecha y revisiones | Salida de revisión | Éxitos acumulados | Casos pendientes en ese momento |
+| --- | --- | ---: | --- |
+| 2026-12-30 · `f34ad272`, `97a4afd5`, `45109dc1`, `dc769176`, `f88cfe44` | H01, H03 → E98–E118 | 100 | 1073, 1074, 2343, 2406 |
+| 2026-12-30 · `4f7946ef` / `e07c63a3` | H01 → E119–E120 | 102 | 1073, 1074 |
+
 **Linux arm64, 2026-12-30.** 34 éxitos distintos (9 P0), tres fallos y
 67 sin ejecutar. Ningún caso seleccionado se omitió. Hubo 45 ejecuciones
 en 18 sesiones. Los seis intentos fallidos incluyen los primeros de
