@@ -224,7 +224,15 @@ class DeploymentTests(unittest.TestCase):
         for i in (2064, 2065):
             self.assertEqual(rows[i]["assessed_outcome"], "incompatible")
             self.assertEqual(rows[i]["setup"], "fixture")
-        for ids in ("2025", "2026", "2064,1536", "2065,2328"):
+        raw = io.StringIO()
+        with patch("sys.argv", ["catalog", "--focus", "--ids", "2025,2026"]), contextlib.redirect_stdout(raw):
+            catalog.main()
+        self.assertEqual({i for i, r in rows.items() if re.search(raw.getvalue().strip(), r["spec"])},
+                         {2025, 2026})
+        for i in (2025, 2026):
+            self.assertEqual(rows[i]["assessed_outcome"], "incompatible")
+            self.assertEqual(rows[i]["extensions"], "Registered local Block device")
+        for ids in ("2025,2064", "2026,2065", "2027,2615", "2027,2015", "2064,1536", "2065,2328"):
             with self.subTest(ids=ids), patch("sys.argv", ["catalog", "--focus", "--ids", ids]), \
                     contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 catalog.main()

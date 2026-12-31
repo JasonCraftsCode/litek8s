@@ -137,6 +137,21 @@ def devices(i):
     return "extension", driver, note
 
 
+def local_media_fixture(i):
+    # The upstream driver creates a fresh loop for each PV. Directory,
+    # preformatted, SELinux and expansion controls use different backing.
+    if i in (2013, 2014, 2015):
+        return "local-raw-restart"
+    if i in (2020, 2022, 2025, 2026, 2027, 2595, 2596, 2600, 2601):
+        return "local-raw"
+    if i in (2044, 2045, 2054):
+        return "local-blank-restart"
+    if i == 2033:
+        return "local-blank-disruption"
+    if 2028 <= i <= 2049 or i in (2059, 2061) or 2609 <= i <= 2615:
+        return "local-blank"
+
+
 def nfs_fixture(i):
     # Historical profiles stay immutable. Only the reviewed native cases
     # can use a registered export. Keep protocols and disruptions separate.
@@ -198,6 +213,19 @@ def requirements(row):
     gate = platform(i, row["spec"])
     if gate:
         return gate
+    if fixture := local_media_fixture(i):
+        note = ("Use an isolated Linux crun worker and a disposable loop device on dedicated scratch. "
+                "Verify the backing file, boot ID, disk sequence, PV UID and exclusive assignment. ")
+        if fixture.endswith("-restart"):
+            note += "Require SSH to a restartable kubelet.service, PID change, heartbeat and Pod UID checks. "
+        if fixture.endswith("-disruption"):
+            note += "Verify the requested disruption and recovery actually occurred. "
+        if fixture.startswith("local-raw"):
+            return ("fixture", "Registered local Block device", note +
+                    "Check volumeDevices, mismatch or unused behavior, no filesystem and final detach.")
+        return ("feature", "Local PV filesystem preparation", note +
+                "Require blank media and explicit first-format authorization. Verify ext4, data and teardown. "
+                "Never preformat or substitute an existing directory.")
     if fixture := nfs_fixture(i):
         return nfs_requirements(i, fixture)
     if p == "upstream" or i in (9, 10):
@@ -295,11 +323,6 @@ def requirements(row):
         return "extension", "External LoadBalancer controller", "Verify UDP or cleanup finalizers as specified by the test."
     if i == 549:
         return "extension", "Image credential provider", "Configure the node credential executable and a private registry."
-    if 2609 <= i <= 2615:
-        return ("feature", "Local PV filesystem preparation",
-                "Requires native formatting and mounting of a blank, explicitly assigned disposable loop device. "
-                "A prepared directory or preformatted filesystem exercises a different case. "
-                "Verify reuse without reformatting and unmount after the last consumer.")
     if i == 99:
         return ("fixture", "kube-proxy",
                 "Use --provider=local and disposable SSH guests with a supervised external kube-proxy. "

@@ -63,6 +63,8 @@ def validate(rows):
 
 
 def selection_fixture(row):
+    if fixture := setup.local_media_fixture(int(row["id"])):
+        return fixture
     if fixture := setup.nfs_fixture(int(row["id"])):
         return fixture
     # Preserve historical profiles. Only reviewed controls can run without

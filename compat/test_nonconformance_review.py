@@ -81,6 +81,14 @@ class RegressionReview(unittest.TestCase):
         self.assertEqual(sum(r["priority"] == "P0" for r in local), 34)
         self.assertEqual({r["id"] for r in local if r["assessed"] == "failed"}, set(range(2609, 2616)))
         self.assertEqual({r["review_state"] for r in local}, {"active"})
+        fixtures = {int(r["id"]): review.catalog.selection_fixture(r)
+                    for r in review.read("catalog") if int(r["id"]) in raw | blank | {2585}}
+        self.assertEqual({i for i, f in fixtures.items() if f == "local-raw-restart"}, {2013, 2014, 2015})
+        self.assertEqual({i for i, f in fixtures.items() if f == "local-raw"}, raw - {2013, 2014, 2015})
+        self.assertEqual({i for i, f in fixtures.items() if f == "local-blank-restart"}, {2044, 2045, 2054})
+        self.assertEqual(fixtures[2033], "local-blank-disruption")
+        self.assertEqual({i for i, f in fixtures.items() if f == "local-blank"}, blank - {2033, 2044, 2045, 2054})
+        self.assertIsNone(fixtures[2585])
         nfs = [r for r in queue if r["area"] == "NFS"]
         self.assertEqual(len(nfs), 104)
         self.assertEqual(sum(r["priority"] == "P0" for r in nfs), 49)
