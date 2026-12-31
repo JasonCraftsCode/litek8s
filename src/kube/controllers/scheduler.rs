@@ -805,8 +805,8 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
             if !local_volume::bound_to(&pv, &pvc) {
                 return blocked_by_prerequisite(api, &pod, "pod has an unbound local persistentvolumeclaim");
             }
-            if pv["spec"]["iscsi"].is_object()
-                || pv["spec"]["nfs"].is_object() && super::csi::read_write_once_pod(&pvc)
+            if (pv["spec"]["iscsi"].is_object() || pv["spec"]["nfs"].is_object())
+                && super::csi::read_write_once_pod(&pvc)
             {
                 exclusive_claims.insert(claim_name.clone(), util::uid(&pvc));
             }

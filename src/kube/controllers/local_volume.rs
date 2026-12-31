@@ -166,45 +166,8 @@ mod nfs;
 pub(crate) use nfs::NfsExport;
 use nfs::nfs_export;
 
-// Pre-attached, single-path iSCSI. Neither binding nor scheduling can
-// authorize discovery, login, formatting or logout on a worker.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct IscsiTarget {
-    pub target_portal: std::net::SocketAddrV4,
-    pub iqn: String,
-    // The v1 protobuf representation omits LUN zero.
-    #[serde(default)]
-    pub lun: u16,
-    #[serde(default)]
-    pub read_only: bool,
-}
-
-fn iscsi_target(pv: &Value) -> Option<IscsiTarget> {
-    let mut source = pv.pointer("/spec/iscsi")?.as_object()?.clone();
-    let spec = &pv["spec"];
-    if !filesystem(pv)
-        || source_fields(pv).count() != 1
-        || spec["accessModes"] != json!(["ReadWriteOncePod"])
-        || !spec["volumeAttributesClassName"].is_null()
-        || !provisioner(pv).is_empty()
-        || !matches!(s(pv, "/spec/persistentVolumeReclaimPolicy"), "" | "Retain")
-        || !spec["mountOptions"].is_null() && !spec["mountOptions"].as_array().is_some_and(Vec::is_empty)
-        || pv.pointer("/metadata/annotations/volume.beta.kubernetes.io~1mount-options").is_some()
-        || source.remove("fsType").is_some_and(|v| v != "" && v != "ext4")
-        || source.remove("iscsiInterface").is_some_and(|v| v != "" && v != "default")
-    {
-        return None;
-    }
-    let target: IscsiTarget = serde_json::from_value(Value::Object(source)).ok()?;
-    let ip = target.target_portal.ip();
-    (target.iqn.starts_with("iqn.")
-        && target.iqn.len() <= 223
-        && target.iqn.bytes().all(|c| c.is_ascii_alphanumeric() || b".:-".contains(&c))
-        && target.target_portal.port() != 0
-        && !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast())
-        .then_some(target)
-}
+mod iscsi;
+pub(crate) use iscsi::{IscsiTarget, iscsi_target};
 
 fn handles_binding(pv: &Value) -> bool {
     is_local(pv)
@@ -268,12 +231,13 @@ fn static_block(pv: &Value) -> bool {
         && provisioner(pv).is_empty()
         && pv["spec"]["volumeAttributesClassName"].is_null()
         && (nfs_export(pv).is_some()
+            || iscsi_target(pv).is_some()
             || static_local(pv)
                 && !Path::new(s(pv, "/spec/local/path")).starts_with("/var/lib/litek8s/volumes")
                 && matches!(checked_source(pv), Some(Backing::Path { .. })))
 }
 
-// Only native local devices participate in automatic Block selection.
+// A local path must be a direct device to participate in automatic Block selection.
 fn local_block(pv: &Value) -> bool {
     static_local(pv) && static_block(pv)
         && Path::new(s(pv, "/spec/local/path")).parent() == Some(Path::new("/dev"))
@@ -957,7 +921,8 @@ pub(super) fn bind(api: &ApiState, claim: &Value, mut pv: Value) -> Result<(), A
         Some(Backing::Managed(node)) if filesystem(claim) => Some(node.to_owned()),
         Some(_) if filesystem(claim) => None,
         None if prebound_block(&pv, claim) => None,
-        None if local_block(&pv) && selects_static_volume(claim) && fits_claim(&pv, claim) => None,
+        None if (local_block(&pv) || iscsi_target(&pv).is_some())
+            && selects_static_volume(claim) && fits_claim(&pv, claim) => None,
         _ => return Ok(()),
     };
     let free = pv["spec"]["claimRef"].is_null();
@@ -968,7 +933,7 @@ pub(super) fn bind(api: &ApiState, claim: &Value, mut pv: Value) -> Result<(), A
         || (util::is_deleting(&pv) && !bound_to(&pv, claim))
         // An explicit request for a free PV must satisfy the claim. An
         // existing matching reservation is completed as in syncUnboundClaim.
-        || ((requested.is_empty() || (free || pv["spec"]["nfs"].is_object()) && !binding_completed(claim))
+        || ((requested.is_empty() || (free || pv["spec"]["nfs"].is_object() || pv["spec"]["iscsi"].is_object()) && !binding_completed(claim))
             && !fits_claim(&pv, claim))
     {
         return Ok(());
@@ -1449,6 +1414,40 @@ mod tests {
     fn get_claim(api: &ApiState) -> Value {
         api.get_object("", "persistentvolumeclaims", "default", "data")
             .unwrap()
+    }
+
+    #[test]
+    fn iscsi_binds_matching_static_modes_without_granting_a_device() -> anyhow::Result<()> {
+        for mode in ["Filesystem", "Block"] {
+            for request in ["automatic", "named", "reserved", "wrong-mode"] {
+                let api = open(None);
+                let mut claim = json!({"metadata":{"name":"data"}, "spec":{
+                    "storageClassName":"pool", "volumeMode":mode, "accessModes":["ReadWriteOnce"],
+                    "resources":{"requests":{"storage":"1Gi"}}}});
+                let mut pv = json!({"metadata":{"name":"disk"}, "spec":{
+                    "storageClassName":"pool", "volumeMode":mode, "accessModes":["ReadWriteOnce"],
+                    "capacity":{"storage":"1Gi"}, "persistentVolumeReclaimPolicy":"Retain",
+                    "iscsi":{"targetPortal":"10.0.0.2", "iqn":"iqn.2026-01.example:disk", "lun":1}}});
+                match request {
+                    "named" => claim["spec"]["volumeName"] = json!("disk"),
+                    "reserved" => pv["spec"]["claimRef"] = json!({"name":"data","namespace":"default"}),
+                    "wrong-mode" => {
+                        claim["spec"]["volumeName"] = json!("disk");
+                        pv["spec"]["volumeMode"] = json!(if mode == "Block" { "Filesystem" } else { "Block" });
+                    }
+                    _ => {}
+                }
+                api.create_object("", "persistentvolumeclaims", Some("default"), claim)?;
+                api.create_object("", "persistentvolumes", None, pv)?;
+                reconcile_volume(&api, "disk")?;
+                reconcile_claim(&api, "default", "data")?;
+                let (pv, claim) = (get_pv(&api, "disk"), get_claim(&api));
+                assert_eq!(bound_to(&pv, &claim), request != "wrong-mode", "{mode} {request}");
+                assert_eq!(mountable(&pv, &claim), mode == "Filesystem" && request != "wrong-mode");
+                assert_eq!(backing(&pv).is_some(), volume_mode(&pv) == "Filesystem");
+            }
+        }
+        Ok(())
     }
 
     #[test]
