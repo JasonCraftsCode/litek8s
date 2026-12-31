@@ -120,6 +120,9 @@ fn main() {
     let cri = protox::compile([root.join("cri/api.proto")], [root]).expect("compile CRI v1 schema");
     prost_build::Config::new().compile_fds(cri).expect("generate CRI v1 types");
 
+    let resources = protox::compile([root.join("podresources/api.proto")], [root]).expect("compile PodResources v1 schema");
+    prost_build::Config::new().compile_fds(resources).expect("generate PodResources v1 types");
+
     let device_plugin = protox::compile([root.join("device-plugin/api.proto")], [root]).expect("compile device plugin schema");
     prost_build::Config::new()
         .btree_map([".v1beta1.ContainerAllocateResponse"])

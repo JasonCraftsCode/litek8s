@@ -4543,6 +4543,10 @@ impl<R: PodRuntime> Worker<R> {
             _ => self.phase(),
         };
         PodView {
+            resource_containers: self.init.iter().filter(|c| c.sidecar)
+                .chain(self.main.iter().filter(|c| !c.ephemeral))
+                .map(|c| (c.name.clone(), self.dra.as_ref().map(|d| d.resources(&c.spec)).unwrap_or_default()))
+                .collect(),
             start_time: self.start_time.clone(),
             started: self.main.iter().chain(&self.init).filter_map(|c| match &c.state {
                 State::Running { started_at } => Some((c.name.clone(), started_at.clone())),

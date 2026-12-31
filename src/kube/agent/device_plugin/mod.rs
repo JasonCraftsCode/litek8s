@@ -4,7 +4,7 @@
 
 mod registration;
 pub(super) use registration::registration_owned;
-mod registration_io;
+pub(super) mod registration_io;
 #[cfg(test)]
 mod tests;
 
@@ -347,6 +347,17 @@ impl Manager {
         }
         self.publish(&state);
         true
+    }
+
+    pub(super) fn allocatable_devices(&self) -> BTreeMap<String, Vec<String>> {
+        self.state.lock().unwrap().plugins.iter()
+            .map(|(name, p)| (name.clone(), p.healthy.iter().cloned().collect())).collect()
+    }
+
+    pub(super) fn assigned_devices(&self, uid: &str, container: &str) -> BTreeMap<String, Vec<String>> {
+        let state = self.state.lock().unwrap();
+        state.held.get(uid).and_then(|containers| containers.get(container)).into_iter()
+            .flatten().map(|(resource, allocation)| (resource.clone(), allocation.ids.clone())).collect()
     }
 
     pub(super) fn has_allocations(&self, uid: &str) -> bool {

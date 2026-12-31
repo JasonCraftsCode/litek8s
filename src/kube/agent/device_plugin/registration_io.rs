@@ -2,7 +2,6 @@
 //! also uses that percent-escaped path as its HTTP/2 authority. The client
 //! can see a different mount path from the agent.
 
-use super::registration::SOCKET;
 
 use anyhow::{Context, Result, ensure};
 use futures_util::StreamExt;
@@ -21,7 +20,7 @@ const CONTINUATION: u8 = 9;
 const END_HEADERS: u8 = 4;
 const MAX_HEADER_BLOCK: usize = 32 * 1024;
 
-fn socket_authority(mut authority: &[u8]) -> bool {
+fn socket_authority(mut authority: &[u8], socket: &str) -> bool {
     if !authority
         .get(..3)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"%2f"))
@@ -51,21 +50,22 @@ fn socket_authority(mut authority: &[u8]) -> bool {
         path.push(byte);
         authority = rest;
     }
-    path.strip_suffix(SOCKET.as_bytes())
+    path.strip_suffix(socket.as_bytes())
         .is_some_and(|parent| parent.ends_with(b"/"))
 }
 
 // The registration listener checks local peer credentials before using this
 // bridge. The authority is never used to locate a socket on the agent.
-pub(super) async fn bridge(
+pub(in crate::kube::agent) async fn bridge(
     stream: UnixStream,
     server: DuplexStream,
-    registration_method: &str,
+    socket: &str,
+    methods: &[&str],
 ) -> Result<()> {
     let (requests, mut responses) = stream.into_split();
     let (mut from_server, to_server) = io::split(server);
     tokio::try_join!(
-        forward_requests(requests, to_server, registration_method),
+        forward_requests(requests, to_server, socket, methods),
         async {
             io::copy(&mut from_server, &mut responses).await?;
             responses.shutdown().await?;
@@ -78,7 +78,8 @@ pub(super) async fn bridge(
 async fn forward_requests(
     mut reader: impl AsyncRead + Unpin,
     mut writer: impl AsyncWrite + Unpin,
-    registration_method: &str,
+    socket: &str,
+    methods: &[&str],
 ) -> Result<()> {
     let mut preface = [0; PREFACE.len()];
     reader.read_exact(&mut preface).await?;
@@ -121,11 +122,11 @@ async fn forward_requests(
                 && pseudo
                     .path
                     .as_ref()
-                    .is_some_and(|path| path.as_ref() == registration_method.as_bytes())
+                    .is_some_and(|path| methods.iter().any(|method| path.as_ref() == method.as_bytes()))
                 && pseudo
                     .authority
                     .as_ref()
-                    .is_some_and(|value| socket_authority(value.as_ref()))
+                    .is_some_and(|value| socket_authority(value.as_ref(), socket))
             {
                 pseudo.set_authority(BytesStr::try_from(Bytes::from_static(b"localhost"))?);
             }

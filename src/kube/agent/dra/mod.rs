@@ -69,36 +69,47 @@ impl std::fmt::Display for PreviousClaim {
 }
 
 #[derive(Default)]
-pub(super) struct Prepared(BTreeMap<String, Vec<wire::Device>>);
+pub(super) struct Prepared(BTreeMap<String, PreparedClaim>);
+
+struct PreparedClaim {
+    claim: wire::Claim,
+    devices: Vec<(String, wire::Device)>,
+}
 
 impl Prepared {
+    // Both OCI edits and the read-only PodResources view must apply the
+    // same request/subrequest selection to the same prepared claim UID.
+    fn selected<'a>(&'a self, container: &'a Value) -> impl Iterator<Item = (&'a wire::Claim, &'a String, &'a wire::Device)> {
+        container.pointer("/resources/claims").and_then(Value::as_array).into_iter().flatten()
+            .filter_map(|c| Some((self.0.get(c["name"].as_str()?)?, c["request"].as_str().unwrap_or_default())))
+            .flat_map(|(prepared, request)| prepared.devices.iter()
+                .filter(move |(_, d)| request.is_empty() || d.request_names.is_empty()
+                    || d.request_names.iter().any(|r| r.split('/').next() == Some(request)))
+                .map(move |(driver, d)| (&prepared.claim, driver, d)))
+    }
+
     pub fn cdi_devices(&self, container: &Value) -> Vec<String> {
-        let mut devices = BTreeSet::new();
-        for claim in container
-            .pointer("/resources/claims")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let alias = claim["name"].as_str().unwrap_or_default();
-            let request = claim["request"].as_str().unwrap_or_default();
-            if let Some(prepared) = self.0.get(alias) {
-                devices.extend(
-                    prepared
-                        .iter()
-                        .filter(|device| {
-                            request.is_empty()
-                                || device.request_names.is_empty()
-                                || device
-                                    .request_names
-                                    .iter()
-                                    .any(|r| r.split('/').next() == Some(request))
-                        })
-                        .flat_map(|device| device.cdi_devices.iter().cloned()),
-                );
+        self.selected(container).flat_map(|(_, _, d)| d.cdi_devices.iter().cloned())
+            .collect::<BTreeSet<_>>().into_iter().collect()
+    }
+
+    pub(super) fn resources(&self, container: &Value) -> Vec<super::node_rpc::api::DynamicResource> {
+        use super::node_rpc::api::{DynamicResource, ClaimResource, CdiDevice};
+        let mut claims = BTreeMap::new();
+        for (claim, driver, d) in self.selected(container) {
+            let resource = claims.entry(&claim.uid).or_insert_with(|| DynamicResource {
+                claim_name: claim.name.clone(), claim_namespace: claim.namespace.clone(), ..Default::default()
+            });
+            let item = ClaimResource {
+                driver_name: driver.clone(), pool_name: d.pool_name.clone(), device_name: d.device_name.clone(),
+                cdi_devices: d.cdi_devices.iter().map(|name| CdiDevice { name: name.clone() }).collect(),
+                share_id: None,
+            };
+            if !resource.claim_resources.contains(&item) {
+                resource.claim_resources.push(item);
             }
         }
-        devices.into_iter().collect()
+        claims.into_values().collect()
     }
 }
 
@@ -275,7 +286,7 @@ impl NodeResources {
             let mut devices = Vec::new();
             for name in context.drivers {
                 if let Some(Some(cached)) = journal[uid].drivers.get(&name) {
-                    devices.extend(cached.iter().cloned());
+                    devices.extend(cached.iter().cloned().map(|d| (name.clone(), d)));
                     continue;
                 }
                 let plugin = self.plugin(&name).await?;
@@ -319,7 +330,7 @@ impl NodeResources {
                     }),
                     "DRA driver {name:?} returned invalid device data"
                 );
-                devices.extend(result.devices.iter().cloned());
+                devices.extend(result.devices.iter().cloned().map(|d| (name.clone(), d)));
                 journal
                     .get_mut(uid)
                     .unwrap()
@@ -327,7 +338,7 @@ impl NodeResources {
                     .insert(name, Some(result.devices));
                 self.save(&journal)?;
             }
-            prepared.0.insert(context.alias, devices);
+            prepared.0.insert(context.alias, PreparedClaim { claim: context.claim, devices });
         }
         if changed {
             // All devices were cached, but a new consumer still needs a reference.

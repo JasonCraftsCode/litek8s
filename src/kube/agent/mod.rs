@@ -33,6 +33,7 @@ mod image_pull;
 pub(crate) mod image_trust;
 mod kube_router;
 mod kubelet;
+mod node_rpc;
 #[cfg(target_os = "linux")]
 mod iscsi;
 #[cfg(target_os = "linux")]
@@ -489,6 +490,7 @@ impl Link {
 /// What stream handlers need to know about a pod, kept by its worker.
 #[derive(Default, Clone, Debug)]
 pub(crate) struct PodView {
+    pub resource_containers: BTreeMap<String, Vec<node_rpc::api::DynamicResource>>,
     pub start_time: String,
     pub started: HashMap<String, String>,
     pub namespace: String,
@@ -557,6 +559,7 @@ pub struct Agent<R: PodRuntime> {
     config: AgentConfig,
     csi: Option<csi::NodeVolumes>,
     device_plugins: Option<device_plugin::Registration>,
+    node_servers: std::sync::OnceLock<node_rpc::Servers>,
     plugin_locks: std::sync::OnceLock<Vec<std::fs::File>>,
     dra: Option<dra::NodeResources>,
     link: watch::Sender<Option<Arc<Link>>>,
@@ -909,6 +912,7 @@ impl<R: PodRuntime> Agent<R> {
             rt: Arc::new(rt),
             csi: config.enable_csi.then(|| csi::NodeVolumes::new(&config.root_dir)),
             device_plugins,
+            node_servers: Default::default(),
             plugin_locks: Default::default(),
             dra: config.enable_dra.then(|| dra::NodeResources::new(&config.root_dir)),
             config,
@@ -2890,6 +2894,7 @@ pub async fn node_agent_with_integrations(
     };
     let agent = Agent::with_overlay(rt, AgentConfig { node_name, root_dir, node, node_ip, devices, enable_csi: options.enable_csi, enable_dra: options.enable_dra, service_dataplane: options.service_dataplane }, overlay, device_plugins);
     let _ = agent.plugin_locks.set(locks);
+    let _ = agent.node_servers.set(node_rpc::start(&agent).await?);
     if let Some(proxy) = &agent.proxy {
         proxy.recognize_pod_networks([&network.pod_cidr, &network.cluster_cidr]);
         proxy.publish_lb.store(network.loadbalancer_ports, Ordering::Relaxed);

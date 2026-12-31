@@ -35,7 +35,7 @@ use crate::kube::grpc::{GrpcClient, GrpcStatus};
     clippy::doc_overindented_list_items,
     clippy::enum_variant_names
 )]
-mod api {
+pub(super) mod api {
     include!(concat!(env!("OUT_DIR"), "/runtime.v1.rs"));
 }
 

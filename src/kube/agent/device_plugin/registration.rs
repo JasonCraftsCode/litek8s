@@ -188,7 +188,7 @@ async fn serve(listener: UnixListener, manager: Weak<Manager>, dir: PathBuf) {
                             .serve_connection(TokioIo::new(server), service);
                         let result = tokio::try_join!(
                             async { connection.await.context("serve device plugin registration") },
-                            registration_io::bridge(stream, bridge, REGISTER),
+                            registration_io::bridge(stream, bridge, SOCKET, &[REGISTER]),
                         );
                         if let Err(error) = result {
                             tracing::debug!(%error, "device plugin registration connection closed");
