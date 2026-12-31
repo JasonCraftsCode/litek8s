@@ -501,6 +501,17 @@ fn new_worker<R: PodRuntime>(
     w
 }
 
+// Scheduling even a no-op resize wakes the Pod state machine. Keep the
+// existing CSI wakeups and opt in only assigned local growth consumers.
+fn resize_enabled<R: PodRuntime>(w: &Worker<R>) -> bool {
+    let Some(volumes) = &w.volumes else { return false };
+    w.agent.csi.is_some() || volumes.values().any(|volume| match volume {
+        #[cfg(target_os = "linux")]
+        Prepared::Media { publication, claim } => !claim.read_only && publication.growth_enabled(),
+        _ => false,
+    })
+}
+
 pub(crate) async fn run<R: PodRuntime>(
     agent: Arc<Agent<R>>,
     pod: Value,
@@ -541,7 +552,7 @@ pub(crate) async fn run<R: PodRuntime>(
             if !w.terminal {
                 let had_volumes = w.volumes.is_some();
                 w.step().await;
-                if !had_volumes && w.volumes.is_some() {
+                if !had_volumes && resize_enabled(&w) {
                     resize_at = Some(Instant::now());
                 }
                 if matches!(w.phase(), "Succeeded" | "Failed") {
@@ -603,7 +614,7 @@ pub(crate) async fn run<R: PodRuntime>(
                 Some(PodMsg::Probe(_)) => {}
                 Some(PodMsg::Wake) => {}
                 Some(PodMsg::Resync) => {
-                    if !w.terminal && w.volumes.is_some() {
+                    if !w.terminal && resize_enabled(&w) {
                         resize_at.get_or_insert_with(Instant::now);
                     }
                 }
@@ -615,7 +626,9 @@ pub(crate) async fn run<R: PodRuntime>(
                             if !w.pending_exits.is_empty() {
                                 w.exit_retry_at = Some(Instant::now());
                             }
-                            resize_at.get_or_insert_with(Instant::now);
+                            if resize_enabled(&w) {
+                                resize_at.get_or_insert_with(Instant::now);
+                            }
                         }
                         continue;
                     }
@@ -696,7 +709,7 @@ pub(crate) async fn run<R: PodRuntime>(
                 }
                 // Reconnected: send the full status again.
                 w.last_sent = None;
-                if !w.terminal && w.volumes.is_some() {
+                if !w.terminal && resize_enabled(&w) {
                     resize_at = Some(Instant::now());
                 }
             }
