@@ -244,13 +244,21 @@ a record does not revoke a running mount.
 
 ## Native iSCSI on Linux
 
-Use a rootful crun worker with Linux disk sequence numbers, the TCP
+Use a rootful Linux worker with disk sequence numbers, the TCP
 initiator, udev by-path links, util-linux and open-iscsi
 (`iscsi-initiator-utils` on Fedora). Start iscsid and load `iscsi_tcp`.
 Reserve the complete target for this worker. Restrict access at the target
 and use an isolated, trusted network. The worker checks the portal, IQN,
 LUN and interface but cannot authenticate a server or fence another host.
 Never expose an untrusted filesystem to the host kernel.
+
+Use direct crun for raw block or filesystem volumes. For filesystems you
+can also use local containerd with access to the same mount tree. The
+agent verifies the mount or pins the selected `subPath` before passing it
+to CRI. CRI cannot require `nosuid,nodev` on the container bind. With
+containerd 2.3.5 and runc 1.5.2 those flags survived only on the worker
+mount. Use crun if you require them inside the container. Authorize only
+trusted media and workloads.
 
 Prepare one manual open-iscsi node record for the exact IPv4 portal and
 IQN on the default TCP interface. Leave it logged out. Set

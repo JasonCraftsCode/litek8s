@@ -669,7 +669,7 @@ before unpublishing.
 ### Unsupported volume sources
 
 Linux workers can mount [registered NFS exports](runtime-integrations.md#native-nfs-on-linux).
-Linux crun workers also support [assigned iSCSI LUNs](runtime-integrations.md#native-iscsi-on-linux).
+Linux workers support [assigned iSCSI LUNs](runtime-integrations.md#native-iscsi-on-linux) with crun and filesystem volumes with local containerd.
 An unsupported iSCSI or FlexVolume source
 blocks volume preparation with an explicit error. Earlier builds could
 write to local scratch space for those sources. Before upgrading affected

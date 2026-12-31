@@ -261,7 +261,7 @@ Borrar el registro no revoca un montaje activo.
 
 ## iSCSI nativo en Linux
 
-Usa crun con privilegios de root, un kernel con números de secuencia de
+Usa un nodo Linux con privilegios de root, números de secuencia de
 disco, iniciador TCP, enlaces por ruta de udev, util-linux y open-iscsi
 (`iscsi-initiator-utils` en Fedora). Inicia iscsid y carga `iscsi_tcp`.
 Reserva el destino completo para este nodo. Restringe el acceso en el
@@ -269,6 +269,14 @@ destino y usa una red privada de confianza. El agente comprueba el portal,
 IQN, LUN e interfaz, pero no puede autenticar al servidor ni impedir
 que otro equipo escriba. Nunca expongas al kernel un sistema de archivos
 de origen desconocido.
+
+Usa crun para bloques sin formato o sistemas de archivos. Para sistemas
+de archivos también puedes usar containerd local con acceso al mismo árbol
+de montajes. El agente prepara y comprueba el montaje o el enlace de
+`subPath` antes de pasarlo a CRI. CRI no permite exigir `nosuid,nodev` en el
+montaje del contenedor. Con containerd 2.3.5 y runc 1.5.2 esas opciones
+solo se conservaron en el nodo. Usa crun si las necesitas dentro del
+contenedor. Autoriza solo medios y cargas de confianza.
 
 Prepara un único registro manual de open-iscsi para el portal IPv4 y el
 IQN exactos en la interfaz TCP predeterminada. Deja la sesión cerrada.
