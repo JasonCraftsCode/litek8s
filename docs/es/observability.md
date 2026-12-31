@@ -360,7 +360,11 @@ de confianza. Ninguno de los servicios está disponible en el proxy del nodo.
   `k8s.io/kubelet` v0.37.3.
 * El socket de inspección requiere crun nativo. Ofrece versión y estado
   CRI v1, listas y estado de sandboxes y contenedores, estadísticas de
-  contenedores y `StopContainer`. Usa el ID completo del contenedor gestionado
+  contenedores y `StopContainer`. También ofrece `ImageFsInfo`, `ListImages`
+  e `ImageStatus` de solo lectura. `crictl` consulta el espacio del almacén
+  de imágenes incluso para listar contenedores. La primera consulta mide el
+  directorio del almacén y las siguientes reutilizan la medición en caché.
+  Usa el ID completo del contenedor gestionado
   y un plazo de 0 a 60 segundos. La parada puede interrumpir el servicio.
   Rige la política de reinicio del Pod. Este socket informa de
   `InspectionOnly` y no permite iniciar Pods, descargar imágenes, ejecutar

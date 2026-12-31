@@ -381,6 +381,10 @@ impl ImageStore {
         })
     }
 
+    pub(in crate::kube::agent) fn root(&self) -> &Path {
+        &self.root
+    }
+
     /// Every index key with its entry (Docker's image list).
     pub fn entries(&self) -> Vec<(String, IndexEntry)> {
         self.load_index().images.into_iter().collect()

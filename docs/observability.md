@@ -339,7 +339,11 @@ untrusted Pods. Neither service is accessible through the node proxy.
   `k8s.io/kubelet` v0.37.3.
 * The inspection endpoint requires native crun. It serves CRI v1 version,
   status, sandbox and container lists and status, container stats and
-  `StopContainer`. Use a full managed workload ID and a timeout of 0–60
+  `StopContainer`. It also supports read-only `ImageFsInfo`, `ListImages`
+  and `ImageStatus`. Even listing containers with `crictl` requires access
+  to image filesystem usage. The first request measures the store directory
+  and subsequent requests reuse the cached measurement.
+  Use a full managed workload ID and a timeout of 0–60
   seconds. A stop can interrupt service. Normal Pod restart policy applies.
   This endpoint reports `InspectionOnly` and cannot launch Pods, pull
   images, execute commands or remove containers. Keep external CRI workers

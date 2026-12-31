@@ -1,5 +1,6 @@
 //! Two separate, opt-in worker-local gRPC services. A PodResources client
 //! must never gain the ability to stop a workload through the same socket.
+mod images;
 mod inspection;
 mod resources;
 mod socket;
@@ -30,10 +31,10 @@ pub(super) mod api {
     include!(concat!(env!("OUT_DIR"), "/v1.rs"));
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone)]
 enum Service {
     Resources,
-    Inspection,
+    Inspection(Arc<super::crun::image::ImageStore>),
 }
 
 pub(super) struct Servers {
@@ -46,10 +47,7 @@ pub(super) async fn start(agent: &Arc<Agent<NodeRuntime>>) -> Result<Servers> {
         tasks: JoinSet::new(),
         sockets: Vec::new(),
     };
-    for (key, service) in [
-        ("LITEK8S_POD_RESOURCES_SOCKET", Service::Resources),
-        ("LITEK8S_INSPECTION_SOCKET", Service::Inspection),
-    ] {
+    for key in ["LITEK8S_POD_RESOURCES_SOCKET", "LITEK8S_INSPECTION_SOCKET"] {
         let Some(path) = std::env::var_os(key) else {
             continue;
         };
@@ -57,10 +55,16 @@ pub(super) async fn start(agent: &Arc<Agent<NodeRuntime>>) -> Result<Servers> {
             cfg!(target_os = "linux") && unsafe { libc::geteuid() } == 0,
             "{key} requires a root Linux worker"
         );
-        ensure!(
-            service != Service::Inspection || matches!(&*agent.rt, NodeRuntime::Crun(_)),
-            "{key} requires native crun"
-        );
+        let service = if key == "LITEK8S_INSPECTION_SOCKET" {
+            Service::Inspection(
+                agent
+                    .rt
+                    .image_store()
+                    .context("LITEK8S_INSPECTION_SOCKET requires native crun")?,
+            )
+        } else {
+            Service::Resources
+        };
         let (bound, listener) = socket::bind(path.into())
             .await
             .with_context(|| format!("bind {key}"))?;
@@ -86,18 +90,22 @@ async fn serve<R: PodRuntime>(
             result=listener.accept(), if tasks.len()<16 => {
                 let Ok((stream,_))=result else {tokio::time::sleep(Duration::from_secs(1)).await; continue};
                 if !stream.peer_cred().is_ok_and(|p|p.uid()==owner) {continue}
-                let agent=agent.clone();
-                let name=name.clone();
+                let agent = agent.clone();
+                let name = name.clone();
+                let service = service.clone();
                 tasks.spawn(async move {
-                    let (io, bridge) = tokio::io::duplex(16*1024);
-                    let server=service_fn(move |req| handle(agent.clone(), service, req));
-                    let mut builder=http2::Builder::new(TokioExecutor::new());
-                    let connection=builder.max_concurrent_streams(8).serve_connection(TokioIo::new(io),server);
-                    let methods:&[&str]=match service {
-                        Service::Resources=>resources::METHODS,
-                        Service::Inspection=>&[],
+                    let methods: &[&str] = match &service {
+                        Service::Resources => resources::METHODS,
+                        Service::Inspection(_) => &[],
                     };
-                    let _=tokio::try_join!(async {connection.await.context("node RPC")},super::device_plugin::registration_io::bridge(stream,bridge,&name,methods));
+                    let (io, bridge) = tokio::io::duplex(16 * 1024);
+                    let server = service_fn(move |req| handle(agent.clone(), service.clone(), req));
+                    let mut builder = http2::Builder::new(TokioExecutor::new());
+                    let connection = builder.max_concurrent_streams(8).serve_connection(TokioIo::new(io), server);
+                    let _ = tokio::try_join!(
+                        async { connection.await.context("node RPC") },
+                        super::device_plugin::registration_io::bridge(stream, bridge, &name, methods),
+                    );
                 });
             }
             _=tasks.join_next(), if !tasks.is_empty()=>{}
@@ -152,7 +160,10 @@ async fn request<R: PodRuntime>(
     let path = parts.uri.path();
     match service {
         Service::Resources => resources::call(&agent, path, &data[5..]),
-        Service::Inspection => inspection::call(&agent, path, &data[5..]).await,
+        Service::Inspection(store) if path.starts_with("/runtime.v1.ImageService/") => {
+            images::call(store, path, &data[5..]).await
+        }
+        Service::Inspection(_) => inspection::call(&agent, path, &data[5..]).await,
     }
 }
 

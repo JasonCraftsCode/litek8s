@@ -54,7 +54,50 @@ async fn unix_services_separate_resources_from_inspection_and_stop() -> Result<(
         Ok(GrpcClient::unix(path))
     };
     let pod = client(Service::Resources, "pod.sock")?;
-    let cri = client(Service::Inspection, "cri.sock")?;
+    let store = super::super::crun::image::ImageStore::open(&dir.join("images"))?;
+    let entry = store.register(
+        &["docker.io/library/demo:latest".into()],
+        br#"{"rootfs":{"diff_ids":[]}}"#,
+    )?;
+    let cri = client(Service::Inspection(Arc::new(store)), "cri.sock")?;
+    let fs = "/runtime.v1.ImageService/ImageFsInfo";
+    assert!(pod.unary(fs, Vec::new(), TIMEOUT).await.is_err());
+    let usage = cri::ImageFsInfoResponse::decode(cri.unary(fs, Vec::new(), TIMEOUT).await?)?;
+    assert!(usage.image_filesystems[0].timestamp > 0);
+    assert!(
+        usage.image_filesystems[0]
+            .used_bytes
+            .as_ref()
+            .unwrap()
+            .value
+            > 0
+    );
+    let status = cri::ImageStatusRequest {
+        image: Some(cri::ImageSpec {
+            image: "demo".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let response = cri
+        .unary(
+            "/runtime.v1.ImageService/ImageStatus",
+            status.encode_to_vec(),
+            TIMEOUT,
+        )
+        .await?;
+    assert_eq!(
+        cri::ImageStatusResponse::decode(response)?
+            .image
+            .unwrap()
+            .id,
+        entry.config
+    );
+    assert!(
+        cri.unary("/runtime.v1.ImageService/RemoveImage", Vec::new(), TIMEOUT)
+            .await
+            .is_err()
+    );
     let id = "a".repeat(32);
     let sandbox = "b".repeat(32);
     let foreign = "c".repeat(32);
