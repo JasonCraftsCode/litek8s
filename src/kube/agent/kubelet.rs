@@ -1,5 +1,9 @@
 //! The slice of the kubelet's own HTTPS API that cluster add-ons scrape:
-//! `/metrics`, `/metrics/resource` (what metrics-server reads), `/healthz` and `/pods`.
+//! fixed, authorized reads shared with the API server node proxy.
+
+mod reads;
+pub(super) use reads::{ProbeCounts, read_stream};
+use protocol::NodeRead;
 
 use std::convert::Infallible;
 use std::fmt::Write as _;
@@ -120,7 +124,16 @@ async fn handle<R: PodRuntime, B>(agent: Arc<Agent<R>>, req: Request<B>) -> Resp
     if req.method() != hyper::Method::GET && !head {
         return text(StatusCode::METHOD_NOT_ALLOWED, "text/plain", "GET or HEAD required".into());
     }
+    let read = match path {
+        "/runningpods/" | "/runningpods" => Some(NodeRead::RunningPods),
+        "/stats/summary" => Some(NodeRead::Summary),
+        "/metrics/cadvisor" => Some(NodeRead::Cadvisor),
+        "/metrics/probes" => Some(NodeRead::Probes),
+        "/logs/" | "/logs" => Some(NodeRead::Logs),
+        _ => None,
+    };
     let content_type = match path {
+        _ if read.is_some() => read.unwrap().content_type(),
         "/metrics" | "/metrics/resource" => "text/plain; version=0.0.4",
         "/pods" => "application/json",
         "/healthz" => "text/plain",
@@ -149,6 +162,10 @@ async fn handle<R: PodRuntime, B>(agent: Arc<Agent<R>>, req: Request<B>) -> Resp
             return text(code, "text/plain", code.canonical_reason().unwrap_or("request refused").into());
         }
     }
+    let query = req.uri().query().unwrap_or_default();
+    if read == Some(NodeRead::Logs) && protocol::log_query(query).is_none() {
+        return text(StatusCode::BAD_REQUEST, "text/plain", "invalid log query".into());
+    }
     if head {
         return text(StatusCode::OK, content_type, String::new());
     }
@@ -160,7 +177,10 @@ async fn handle<R: PodRuntime, B>(agent: Arc<Agent<R>>, req: Request<B>) -> Resp
             Some(items) => protocol::kubelet_pod_list(items).to_string(),
             None => return text(StatusCode::SERVICE_UNAVAILABLE, "text/plain", "pod inventory too large".into()),
         },
-        _ => unreachable!("checked kubelet path"),
+        _ => match reads::render(&agent, read.unwrap(), query).await {
+            Some(body) => body,
+            None => return text(StatusCode::SERVICE_UNAVAILABLE, "text/plain", "node read unavailable".into()),
+        },
     };
     text(StatusCode::OK, content_type, body)
 }
@@ -334,7 +354,7 @@ async fn kubelet_pod_proxy_authorizes_the_exact_node_and_port() -> anyhow::Resul
     ] {
         let mut headers = hyper::HeaderMap::new();
         headers.insert(hyper::header::AUTHORIZATION, format!("Bearer {token}").parse()?);
-        for suffix in ["pods", "metrics", "metrics/resource"] {
+        for suffix in ["pods", "metrics", "metrics/resource", "metrics/cadvisor", "metrics/probes", "stats/summary", "runningpods/"] {
             let path = format!("/api/v1/nodes/{target}/proxy/{suffix}");
             let result = authn::check(&api, &hyper::Method::GET, &path, &Default::default(), &headers, &Default::default(), None).await;
             assert_eq!(result.err().map(|e| e.code), (!allowed).then_some(StatusCode::FORBIDDEN), "{path}");
@@ -399,7 +419,7 @@ async fn kubelet_pod_proxy_reports_worker_phase_during_pre_stop() -> anyhow::Res
     for path in [
         "/api/v2/nodes/n1/proxy/pods",
         "/api/v1/nodes/n1:10255/proxy/pods", "/api/v1/nodes/https:n1:10250/proxy/pods",
-        "/api/v1/nodes/n1/proxy/pods/other", "/api/v1/nodes/n1/proxy/metrics/cadvisor",
+        "/api/v1/nodes/n1/proxy/pods/other", "/api/v1/nodes/n1/proxy/metrics/cadvisor/extra",
     ] {
         assert!(route(&api, path, &request, None).await.is_err(), "{path}");
     }
@@ -435,7 +455,7 @@ async fn kubelet_pod_proxy_requires_the_requested_agents_capability() -> anyhow:
     for (name, code) in [
         ("missing", StatusCode::NOT_FOUND), ("old", StatusCode::SERVICE_UNAVAILABLE), ("offline", StatusCode::SERVICE_UNAVAILABLE),
     ] {
-        for suffix in ["pods", "metrics", "metrics/resource"] {
+        for suffix in ["pods", "metrics", "metrics/resource", "metrics/cadvisor", "metrics/probes", "stats/summary", "runningpods/"] {
             let path = format!("/api/v1/nodes/{name}:10250/proxy/{suffix}");
             let response = route(&api, &path, &request, None).await;
             assert_eq!(response.err().unwrap().code, code, "{path}");
@@ -480,7 +500,7 @@ async fn kubelet_proxy_reads_agent_metrics_on_fixed_get_routes() -> anyhow::Resu
     }
     for path in [
         "/api/v1/nodes/n1:10255/proxy/metrics", "/api/v1/nodes/https:n1:10250/proxy/metrics",
-        "/api/v1/nodes/n1/proxy/metrics/resource/extra", "/api/v1/nodes/n1/proxy/stats/summary",
+        "/api/v1/nodes/n1/proxy/metrics/resource/extra", "/api/v1/nodes/n1/proxy/stats/summary/extra",
     ] {
         assert!(route(&api, path, &get, None).await.is_err(), "{path}");
     }
@@ -506,7 +526,7 @@ async fn kubelet_metrics_reviews_the_request_method_before_dispatch() -> anyhow:
         }
         handle(agent.clone(), req.body(()).unwrap())
     };
-    for path in ["/metrics", "/metrics/resource"] {
+    for path in ["/metrics", "/metrics/resource", "/metrics/cadvisor", "/metrics/probes"] {
         for method in [Method::HEAD, Method::GET] {
             for token in ["", "invalid"] {
                 assert_eq!(request(path, method.clone(), token).await.status(), StatusCode::UNAUTHORIZED);
@@ -637,5 +657,52 @@ async fn kubelet_volume_manager_counts_each_published_csi_target_once() -> anyho
         r#"volume_manager_total_volumes{plugin_name="kubernetes.io/csi:a.csi",state="actual_state_of_world"} 2"#,
         r#"volume_manager_total_volumes{plugin_name="kubernetes.io/csi:b.csi",state="actual_state_of_world"} 1"#,
     ]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn kubelet_extended_reads_are_scoped_and_use_runtime_data() -> anyhow::Result<()> {
+    use crate::kube::server::{Req, route};
+    use http_body_util::BodyExt;
+    let root = tempfile::tempdir()?;
+    let (api, agent) = super::podcert_e2e::connected_agent(root.path()).await;
+    let stats = grant_token(&api, "stats", "get", "nodes/stats", "n1")?;
+    let pods = grant_token(&api, "pods", "get", "nodes/pods", "n1")?;
+    let log = grant_token(&api, "log", "get", "nodes/log", "n1")?;
+    let get = |path: &str, token: &str| {
+        handle(agent.clone(), Request::builder().uri(path).header("authorization", format!("Bearer {token}")).body(()).unwrap())
+    };
+    assert_eq!(get("/stats/summary", &pods).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(get("/runningpods/", &stats).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(get("/stats/summary", &stats).await.status(), StatusCode::OK);
+    assert_eq!(get("/runningpods/", &pods).await.status(), StatusCode::OK);
+    assert_eq!(get("/logs/?query=x", &pods).await.status(), StatusCode::FORBIDDEN);
+    for query in ["", "query=%2Fetc%2Fpasswd", "query=a&query=b", "query=agent&tailLines=0", "query=agent&tailLines=1001", "query=agent&pattern=.*"] {
+        assert_eq!(get(&format!("/logs/?{query}"), &log).await.status(), StatusCode::BAD_REQUEST);
+        let req = Req::for_test(hyper::Method::GET, query, "", b"");
+        assert_eq!(route(&api, "/api/v1/nodes/n1/proxy/logs/", &req, None).await.unwrap_err().code, StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(protocol::log_query("query=worker&tailLines=9"), Some(("worker".into(),9)));
+    agent.views.lock().unwrap().insert("missing".into(), super::PodView {
+        namespace: "ns".into(), name: "pod".into(), sandbox: Some("gone".into()), ..Default::default()
+    });
+    agent.probe_counts.lock().unwrap().entry("missing".into()).or_default().insert(("app".into(), "Liveness", "failed"), 3);
+    for suffix in ["runningpods/", "stats/summary", "metrics/probes", "metrics/cadvisor"] {
+        let req = Req::for_test(hyper::Method::GET, "", "", b"");
+        let resp = route(&api, &format!("/api/v1/nodes/n1/proxy/{suffix}"), &req, None).await?;
+        let bytes = resp.into_body().collect().await?.to_bytes();
+        let text = std::str::from_utf8(&bytes)?;
+        match suffix {
+            "runningpods/" => assert_eq!(serde_json::from_str::<serde_json::Value>(text)?["items"], json!([])),
+            "stats/summary" => {
+                let data = serde_json::from_str::<serde_json::Value>(text)?;
+                assert_eq!(data["node"]["nodeName"], "n1");
+                assert!(data["node"]["fs"]["capacityBytes"].as_u64().unwrap() > 0);
+            }
+            "metrics/probes" => assert!(text.contains("result=\"failed\"") && text.ends_with(" 3\n"), "{text}"),
+            _ => assert!(text.contains("machine_cpu_cores"), "{text}"),
+        }
+    }
+    assert_eq!(api.hub.stream_count(), 0);
     Ok(())
 }

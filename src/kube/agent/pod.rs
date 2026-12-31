@@ -3364,6 +3364,14 @@ impl<R: PodRuntime> Worker<R> {
         if c.image_stop_deadline.is_some() || !c.probes.contains_key(&r.kind) {
             return;
         }
+        let result = if r.outcome.ok() { "successful" } else { "failed" };
+        let kind = match r.kind {
+            ProbeKind::Startup => "Startup",
+            ProbeKind::Readiness => "Readiness",
+            ProbeKind::Liveness => "Liveness",
+        };
+        *self.agent.probe_counts.lock().unwrap().entry(self.uid.clone()).or_default()
+            .entry((r.container.clone(), kind, result)).or_default() += 1;
         let probe_field = match r.kind {
             ProbeKind::Startup => "startupProbe",
             ProbeKind::Readiness => "readinessProbe",
@@ -4535,6 +4543,11 @@ impl<R: PodRuntime> Worker<R> {
             _ => self.phase(),
         };
         PodView {
+            start_time: self.start_time.clone(),
+            started: self.main.iter().chain(&self.init).filter_map(|c| match &c.state {
+                State::Running { started_at } => Some((c.name.clone(), started_at.clone())),
+                _ => None,
+            }).collect(),
             namespace: self.ns.clone(),
             name: self.name.clone(),
             phase,

@@ -37,6 +37,27 @@ pub(crate) const MAX_KUBELET_PODS_BYTES: usize = 1024 * 1024;
 /// The agent can serve its two Prometheus endpoints over the node connection.
 pub const KUBELET_METRICS_FEATURE: &str = "kubelet-metrics-v1";
 pub(crate) const MAX_KUBELET_METRICS_BYTES: usize = 4 * 1024 * 1024;
+pub const KUBELET_READ_FEATURE: &str = "kubelet-reads-v1";
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum NodeRead {
+    RunningPods,
+    Summary,
+    Cadvisor,
+    Probes,
+    Logs,
+}
+
+impl NodeRead {
+    pub(crate) fn content_type(self) -> &'static str {
+        match self {
+            Self::Summary | Self::RunningPods => "application/json",
+            Self::Probes | Self::Cadvisor => "text/plain; version=0.0.4",
+            Self::Logs => "text/plain; charset=utf-8",
+        }
+    }
+}
+
 /// One bounded, sandbox-local application sample for a rollout.
 pub const ROLLOUT_SAMPLE_FEATURE: &str = "rollout-sample-v1";
 /// The agent sends [`Message::PodEvent`]s.
@@ -349,6 +370,7 @@ pub enum Message {
     KubeletPods { stream: u32 },
     /// One Prometheus text frame for /metrics or /metrics/resource.
     KubeletMetrics { stream: u32, resource: bool },
+    KubeletRead { stream: u32, endpoint: NodeRead, query: String },
     Resize { stream: u32, width: u16, height: u16 },
     /// The client went away: stop the stream.
     Cancel { stream: u32 },
@@ -639,4 +661,21 @@ mod tests {
         assert!(error.to_string().contains("app/huge"), "{error}");
         assert!(!error.to_string().contains("clusterIP"));
     }
+}
+
+/// Only a single named service and bounded tail. Never forward host paths or flags.
+pub(crate) fn log_query(raw: &str) -> Option<(String, u16)> {
+    if raw.len() > 512 { return None; }
+    let (mut unit, mut lines) = (None, None);
+    for (key, value) in url::form_urlencoded::parse(raw.as_bytes()) {
+        match key.as_ref() {
+            "query" if unit.is_none() && !value.is_empty() && value.len() <= 100
+                && value.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && value.bytes().all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c)) => unit = Some(value.into_owned()),
+            "tailLines" if lines.is_none() => lines = Some(value.parse().ok()?),
+            _ => return None,
+        }
+    }
+    let lines = lines.unwrap_or(100);
+    (1..=1000).contains(&lines).then_some((unit?, lines))
 }

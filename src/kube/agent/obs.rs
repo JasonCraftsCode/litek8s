@@ -38,7 +38,7 @@ fn settings<R: PodRuntime>(agent: &Agent<R>) -> Option<ObsSettings> {
 }
 
 /// What the sampler needs to know about the pods running here.
-async fn pods<R: PodRuntime>(agent: &Arc<Agent<R>>) -> Vec<PodRef> {
+pub(super) async fn pods<R: PodRuntime>(agent: &Arc<Agent<R>>) -> Vec<PodRef> {
     let views: Vec<(String, super::PodView)> = agent.views.lock().unwrap().iter().map(|(u, v)| (u.clone(), v.clone())).collect();
     let rt = agent.runtime();
     let mut out = Vec::with_capacity(views.len());

@@ -3707,8 +3707,11 @@ fn validate_token_request(obj: &Value, namespace: &str, account: &str, expiratio
     Err(token_request_invalid("", "spec.expirationSeconds", &format!("Invalid value: {expiration}: {message}")))
 }
 
+use super::agent::protocol::NodeRead;
+
 #[derive(Clone, Copy)]
 enum KubeletRead {
+    Extended(NodeRead),
     Pods,
     Metrics { resource: bool },
 }
@@ -3718,6 +3721,11 @@ enum KubeletRead {
 fn kubelet_route<'a>(method: &Method, rest: &[&'a str]) -> Option<(&'a str, KubeletRead)> {
     let ["nodes", id, "proxy", suffix @ ..] = rest else { return None };
     let read = match suffix {
+        ["runningpods"] => KubeletRead::Extended(NodeRead::RunningPods),
+        ["stats", "summary"] => KubeletRead::Extended(NodeRead::Summary),
+        ["metrics", "cadvisor"] => KubeletRead::Extended(NodeRead::Cadvisor),
+        ["metrics", "probes"] => KubeletRead::Extended(NodeRead::Probes),
+        ["logs"] => KubeletRead::Extended(NodeRead::Logs),
         ["pods"] => KubeletRead::Pods,
         ["metrics"] => KubeletRead::Metrics { resource: false },
         ["metrics", "resource"] => KubeletRead::Metrics { resource: true },
@@ -3727,23 +3735,29 @@ fn kubelet_route<'a>(method: &Method, rest: &[&'a str]) -> Option<(&'a str, Kube
     (method == Method::GET && super::cel::lib::is_dns1123_subdomain(node).is_empty()).then_some((node, read))
 }
 
-async fn kubelet_proxy(state: &ApiState, node: &str, endpoint: KubeletRead) -> Result<Response<Body>, ApiError> {
+async fn kubelet_proxy(state: &ApiState, node: &str, endpoint: KubeletRead, query: &str) -> Result<Response<Body>, ApiError> {
     use super::agent::{hub::StreamEvent, protocol::{self, Message, KubeletPod}};
 
     if state.get_object("", "nodes", "", node).is_none() {
         return Err(ApiError::not_found_path());
     }
+    let query = if matches!(endpoint, KubeletRead::Extended(NodeRead::Logs)) {
+        protocol::log_query(query).ok_or_else(|| ApiError::bad_request("invalid log query"))?;
+        query
+    } else { "" };
     let (feature, max_bytes, unavailable) = match endpoint {
+        KubeletRead::Extended(_) => (protocol::KUBELET_READ_FEATURE, protocol::MAX_KUBELET_METRICS_BYTES, "node read unavailable"),
         KubeletRead::Pods => (protocol::KUBELET_PODS_FEATURE, protocol::MAX_KUBELET_PODS_BYTES, "node agent Pod inventory unavailable"),
         KubeletRead::Metrics { .. } => (protocol::KUBELET_METRICS_FEATURE, protocol::MAX_KUBELET_METRICS_BYTES, "node agent metrics unavailable"),
     };
     let read = async {
         let mut stream = state.hub.open_optional_stream(node, Some(feature), |stream| match endpoint {
+            KubeletRead::Extended(endpoint) => Message::KubeletRead { stream, endpoint, query: query.into() },
             KubeletRead::Pods => Message::KubeletPods { stream },
             KubeletRead::Metrics { resource } => Message::KubeletMetrics { stream, resource },
         }).await.ok()?;
         let StreamEvent::Data { channel: 1, bytes } = stream.events.recv().await? else { return None };
-        if bytes.is_empty() || bytes.len() > max_bytes {
+        if bytes.len() > max_bytes || (bytes.is_empty() && !matches!(endpoint, KubeletRead::Extended(NodeRead::Logs))) {
             return None;
         }
         let StreamEvent::Done { error: None, exit_code: None } = stream.events.recv().await? else { return None };
@@ -3751,6 +3765,24 @@ async fn kubelet_proxy(state: &ApiState, node: &str, endpoint: KubeletRead) -> R
             KubeletRead::Pods => {
                 let pods = serde_json::from_slice::<Vec<KubeletPod>>(&bytes).ok()?;
                 (pods.len() <= protocol::MAX_KUBELET_PODS).then(|| json_response(StatusCode::OK, &protocol::kubelet_pod_list(pods)))
+            }
+            KubeletRead::Extended(read) => {
+                std::str::from_utf8(&bytes).ok()?;
+                match read {
+                    NodeRead::RunningPods => {
+                        let pods = serde_json::from_slice::<Vec<KubeletPod>>(&bytes).ok()?;
+                        return (pods.len() <= protocol::MAX_KUBELET_PODS).then(|| json_response(StatusCode::OK, &protocol::kubelet_pod_list(pods)));
+                    }
+                    NodeRead::Summary => {
+                        let v: Value = serde_json::from_slice(&bytes).ok()?;
+                        if v["node"]["nodeName"] != node || !v["pods"].is_array() { return None; }
+                        return Some(json_response(StatusCode::OK, &v));
+                    }
+                    _ => {}
+                }
+                let mut response = Response::new(full(bytes));
+                response.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static(read.content_type()));
+                Some(response)
             }
             KubeletRead::Metrics { .. } => {
                 std::str::from_utf8(&bytes).ok()?;
@@ -3805,7 +3837,7 @@ async fn resource_request(
     }
     if group.is_empty() {
         if version == "v1" && let Some((node, endpoint)) = kubelet_route(&req.method, rest) {
-            return kubelet_proxy(state, node, endpoint).await.map(|response| req.proxied(response));
+            return kubelet_proxy(state, node, endpoint, &req.raw_query).await.map(|response| req.proxied(response));
         }
         // `.../pods/<name>[:port]/proxy/<path>`: the rest of the URL is the
         // path on the pod, trailing slash included.
@@ -7437,8 +7469,10 @@ impl ApiState {
         };
         let subresource = match endpoint {
             "/healthz" => "healthz",
-            "/metrics" | "/metrics/resource" => "metrics",
-            "/pods" => "pods",
+            "/metrics" | "/metrics/resource" | "/metrics/cadvisor" | "/metrics/probes" => "metrics",
+            "/pods" | "/runningpods/" | "/runningpods" => "pods",
+            "/stats/summary" => "stats",
+            "/logs/" | "/logs" => "log",
             _ => return 403,
         };
         if token.len() > 32 * 1024 || join::token_kind(self, token).is_some() {
@@ -7457,7 +7491,7 @@ impl ApiState {
         if allowed(&attrs) {
             return 200;
         }
-        if matches!(endpoint, "/pods" | "/healthz") {
+        if matches!(endpoint, "/pods" | "/runningpods/" | "/runningpods" | "/healthz") {
             attrs.subresource = "proxy".into();
             if allowed(&attrs) {
                 return 200;

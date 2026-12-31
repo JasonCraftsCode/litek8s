@@ -188,16 +188,22 @@ impl Collector {
     /// One sample of everything (blocking: reads files; run it off the
     /// async workers).
     pub fn sample(&mut self, pods: &[PodRef], claims: &[ClaimRef]) -> Vec<(Labels, f64)> {
-        let mut out = Vec::new();
-        self.node_metrics(&mut out);
-        for pod in pods {
-            self.pod_metrics(pod, &mut out);
-        }
+        let mut out = self.resource_samples(pods);
         for (mut labels, value) in self.volume_stats.lock().unwrap().samples(claims) {
             labels.extend(l(&[("job", "kubelet"), ("metrics_path", "/metrics"), ("instance", &self.node), ("node", &self.node)]));
             out.push((labels, value));
         }
         self.breakdown(&mut out);
+        out
+    }
+
+    /// On-demand kubelet reads must not trigger a disk walk or touch the volume cache.
+    pub(crate) fn resource_samples(&mut self, pods: &[PodRef]) -> Vec<(Labels, f64)> {
+        let mut out = Vec::new();
+        self.node_metrics(&mut out);
+        for pod in pods {
+            self.pod_metrics(pod, &mut out);
+        }
         out
     }
 
@@ -531,7 +537,7 @@ impl SeriesIds {
 /// CPU modes; `MemTotal - MemAvailable`). In the macOS dev VM the second
 /// would count the balloon's pages as used and every cell would see the
 /// whole VM.
-fn node_usage(cgroup: &Path, stat: Option<&str>, meminfo: Option<&str>) -> Option<(f64, f64)> {
+pub(crate) fn node_usage(cgroup: &Path, stat: Option<&str>, meminfo: Option<&str>) -> Option<(f64, f64)> {
     if let Some(current) = read_u64(&cgroup.join("memory.current")) {
         let cpu = kv(&read(&cgroup.join("cpu.stat"))?, "usage_usec")? as f64 / 1e6;
         let inactive = read(&cgroup.join("memory.stat")).and_then(|m| kv(&m, "inactive_file")).unwrap_or(0);

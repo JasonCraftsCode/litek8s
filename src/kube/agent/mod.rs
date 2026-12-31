@@ -489,6 +489,8 @@ impl Link {
 /// What stream handlers need to know about a pod, kept by its worker.
 #[derive(Default, Clone, Debug)]
 pub(crate) struct PodView {
+    pub start_time: String,
+    pub started: HashMap<String, String>,
     pub namespace: String,
     pub name: String,
     pub phase: &'static str,
@@ -561,6 +563,7 @@ pub struct Agent<R: PodRuntime> {
     api: Mutex<Option<ApiEndpoint>>,
     workers: Mutex<HashMap<String, WorkerMailbox>>,
     views: Mutex<HashMap<String, PodView>>,
+    probe_counts: Mutex<kubelet::ProbeCounts>,
     terminated_containers: Mutex<BTreeMap<(&'static str, i64, &'static str), u64>>,
     view_changes: watch::Sender<()>,
     resources: Mutex<Option<pressure::Report>>,
@@ -913,6 +916,7 @@ impl<R: PodRuntime> Agent<R> {
             api: Mutex::new(None),
             workers: Mutex::new(HashMap::new()),
             views: Mutex::new(HashMap::new()),
+            probe_counts: Mutex::default(),
             terminated_containers: Mutex::default(),
             view_changes: watch::Sender::new(()),
             resources: Mutex::default(),
@@ -1221,6 +1225,7 @@ impl<R: PodRuntime> Agent<R> {
             pod::run(agent.clone(), pod_obj, tx, rx).await;
             agent.workers.lock().unwrap().remove(&uid);
             agent.views.lock().unwrap().remove(&uid);
+            agent.probe_counts.lock().unwrap().remove(&uid);
             agent.view_changes.send_replace(());
             agent.claims.lock().unwrap().remove(&uid);
         });
@@ -1392,6 +1397,7 @@ impl<R: PodRuntime> Agent<R> {
             protocol::MACHINE_FEATURE,
             protocol::KUBELET_PODS_FEATURE,
             protocol::KUBELET_METRICS_FEATURE,
+            protocol::KUBELET_READ_FEATURE,
             protocol::POD_EVENTS_FEATURE,
             protocol::LOAD_BALANCER_OWNER_FEATURE,
             protocol::VOLUME_RECLAIM_FEATURE,
@@ -1765,6 +1771,9 @@ impl<R: PodRuntime> Agent<R> {
             }
             Message::KubeletPods { stream } => {
                 self.spawn_stream(link, stream, move |agent, link, _| kubelet::pods_stream(agent, link, stream));
+            }
+            Message::KubeletRead { stream, endpoint, query } => {
+                self.spawn_stream(link, stream, move |agent, link, _| kubelet::read_stream(agent, link, stream, endpoint, query));
             }
             Message::KubeletMetrics { stream, resource } => {
                 self.spawn_stream(link, stream, move |agent, link, _| kubelet::metrics_stream(agent, link, stream, resource));
