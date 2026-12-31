@@ -7583,27 +7583,84 @@ interrumpido solo permitió verificación sin conexión. Se comprobó que no
 quedaron invitados, discos, claves, túneles ni réplicas de registro propios.
 
 
+### Limpieza de PV locales durante una interrupción del agente · 2026-12-31
+
+En `479279bc` **pasaron 43 de los 45 casos locales originales, incluidos
+los 34 P0**. De los 44 ejecutados, cuatro pasaron por primera vez y 39
+repitieron éxitos anteriores. Uno falló, ninguno se omitió y 2585 quedó sin
+ejecutar. El [registro de casos](../../../compat/nonconformance-local-media-v1.37.3.csv)
+conserva el primer éxito de cada caso. El [registro de intentos](../../../compat/nonconformance-local-media-attempts-v1.37.3.csv)
+conserva los 47 anteriores y los 56 de esta ejecución.
+
+| Casos | Observaciones |
+| --- | --- |
+| 2013 y 2014 · H01 → E121 | El enlace del Pod apuntaba al dispositivo de bucle asignado y el registro global coincidía con el dispositivo y el UID del Pod. Ambos permanecieron al detener el agente y desaparecieron tras reiniciarlo. Se verificó por separado el contenido del registro porque la prueba original solo comprueba el código de salida de find antes de eliminar el Pod. |
+| 2044 y 2045 · H01 → E124 | El montaje completo de ext4 y el montaje de enlace del subPath local del Pod seguían visibles con el agente detenido. Ambos desaparecieron tras reiniciarlo. |
+| 39 repeticiones | Los demás casos de E121–E125 volvieron a pasar. Los casos 2015 y 2054 leyeron sus datos originales tras cambiar el PID del agente. Los casos 2029–2032 produjeron los errores de configuración de subPath esperados. |
+| 2033 · fallo | La prueba encontró y desmontó el enlace. El montaje principal permaneció. Tras 12 reintentos falló la parada mediante `crictl` en `test/e2e/storage/testsuites/subpath.go:1154`. El controlador y el verificador terminaron con código 1. El uso directo de crun no expone una interfaz CRI y la máquina carecía de `crictl`. Repetir cuando los dispositivos locales registrados admitan un entorno CRI real. |
+| 2585 · sin ejecutar | Mantener la restricción para directorios montados y exigir pruebas de la capacidad anunciada antes de ampliar. |
+
+La API siguió disponible en las cuatro pruebas de eliminación. Ambas
+eliminaciones forzadas terminaron durante la interrupción. Las dos solicitudes
+normales comenzaron con el agente detenido y terminaron tras reiniciarlo,
+con 30 segundos de gracia. Un control independiente con crun desmontó un
+enlace, comprobó su ausencia y detuvo solo el lector. Verificó un nuevo
+contenedor y PID, el enlace recuperado y el marcador original en el mismo
+Pod y disco. El núcleo reutilizó el identificador de montaje. Este control
+no suma éxitos de la batería original.
+
+Usa el [extracto del plan local](../../specs/13a-local-media-plan-v1.37.3.csv)
+y la [configuración de las pruebas](../../specs/13a-local-media-fixtures-v1.37.3.csv)
+con la [guía de registro](../local-volumes.md). Los extractos cubren los 43
+casos acreditados. Para `--plan` usa el plan completo. Cada uno de los tres
+clústeres KVM aislados de Fedora 45 tenía tres nodos de 1 vCPU y 512 MiB,
+discos de sistema y datos de 8 GiB cada uno y un disco temporal exclusivo
+de 1 GiB en `/tmp`. Se usaron WireGuard integrado, SELinux en modo estricto,
+crun 1.29.1 y máquinas Ubuntu independientes con la batería v1.37.3 sin
+modificar, proveedor local, semilla 137003 y un proceso de pruebas. La
+compilación de depuración con musl y dependencias fijadas coincidió con el
+archivo del Mac y los 355 archivos de código fuente. Pasaron 45 pruebas
+específicas distintas y las cinco pruebas en disco temporal.
+
+Se observaron 56 PV, incluidos 43 con montaje completo y UUID de ext4
+verificado, 11 publicaciones de bloque y dos controles de modo incompatible
+o dispositivo sin usar. Ningún dispositivo de bloque sin procesar mostró
+ext4. Editar el control de memoria del lanzador privado mientras se ejecutaba
+provocó la salida 127 tras resultados positivos en JUnit y el verificador
+para 2015, 2029–2032 y 2609–2615. El registro conserva estos 12 intentos
+sin verificar. Los 12 pasaron con máquinas de pruebas y PV nuevos. Los
+15 informes reprodujeron los códigos del verificador. Se comprobó la
+limpieza de los nueve nodos antes de destruirlos. No quedaron máquinas,
+dispositivos de bucle, montajes, asignaciones, claves, túneles ni puertos
+en escucha de esta ejecución.
+
+Las pruebas privadas en `litek8s-media2.bBLVbp9o/evidence` de Fedora incluyen
+`attempts.jsonl`, `outages.jsonl`, `publications.jsonl`, `binaries`,
+`inputs.sha256` y `mirror-check` con las huellas de las imágenes. El SHA-256
+del manifiesto de 496 archivos es
+`8c0055f6968fe62186406029a19b3ca8edb2c6edaff08cd6b17a8b1f3bf9588a`.
+
 ### Punto de control
 
-**1.689 candidatos de litek8s, 9 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos sin clasificar.**
-De los 941 éxitos de la campaña, 113 coinciden con los 861
+**1.693 candidatos de litek8s, 5 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos sin clasificar.**
+De los 945 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
-casos iniciales, 722 tienen éxitos nuevos y 1.055 una decisión de alcance.
+casos iniciales, 726 tienen éxitos nuevos y 1.051 una decisión de alcance.
 Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 
 | Casos pendientes al inicio | Casos |
 | --- | ---: |
-| Éxitos nuevos | 722 |
+| Éxitos nuevos | 726 |
 | Falta el entorno o la plataforma | 636 |
-| Capacidad no admitida | 110 |
+| Capacidad no admitida | 106 |
 | Combinación excluida | 168 |
 | Función opcional desactivada de forma predeterminada | 89 |
 | Falta un componente | 37 |
 | Legado, omisión incondicional o API retirada | 15 |
 | **Total** | **1.777** |
 
-De las 1.055 decisiones de alcance, 1.046 siguen confirmadas. Continúan en revisión
-6 casos de PV locales nativos, 2 casos NFS y el
+De las 1.051 decisiones de alcance, 1.046 siguen confirmadas. Continúan en revisión
+2 casos de PV locales nativos, 2 casos NFS y el
 [1011](#limpieza-de-dispositivos-ante-fallos-parciales), pendiente de que
 una reserva independiente sobreviva a la eliminación forzada.
 
@@ -7616,11 +7673,11 @@ Estas comprobaciones no certifican la versión final.
 | Ruta | Con éxito | Sin éxito | Total |
 | --- | ---: | ---: | ---: |
 | Integrada | 1.133 | 45 | 1.178 |
-| Ampliada | 556 | 23 | 579 |
-| Subtotal planificado | 1.689 | 68 | 1.757 |
-| Revisión | 0 | 987 | 987 |
+| Ampliada | 560 | 23 | 583 |
+| Subtotal planificado | 1.693 | 68 | 1.761 |
+| Revisión | 0 | 983 | 983 |
 
-De los 1.219 casos reabiertos, 342 tienen nuevos éxitos (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones, 29 E-SEL, 1 E-CSI-CRI, 4 E-CSI-restart, 28 E-local-restart, 8 E-NFS-restart, 4 E-iSCSI-restart, 11 E-SEL-metrics, 3 E-SEL-status, 102 de NFS nativo, 39 de PV locales nativos).
+De los 1.219 casos reabiertos, 346 tienen nuevos éxitos (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones, 29 E-SEL, 1 E-CSI-CRI, 4 E-CSI-restart, 28 E-local-restart, 8 E-NFS-restart, 4 E-iSCSI-restart, 11 E-SEL-metrics, 3 E-SEL-status, 102 de NFS nativo, 43 de PV locales nativos).
 De los 31 fallos P0, solo 1011 sigue en revisión. Los 23 casos B18 previamente
 abiertos cuentan con éxitos integrados verificados en `300eaf6d`.
 

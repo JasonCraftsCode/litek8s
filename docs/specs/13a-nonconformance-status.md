@@ -7079,27 +7079,79 @@ The 463-file audit passed. The interrupted cluster allowed offline verification
 only. Final checks found no owned guests, disks, keys, tunnels or mirrors.
 
 
+### Local PV cleanup during worker outages · 2026-12-31
+
+On `479279bc`, **43 of the 45 original local cases passed, including all
+34 P0 cases**. Of the 44 attempted, four passed for the first time and
+39 repeated earlier passes. One failed, none skipped and 2585 stayed
+unrun. The [case ledger](../../compat/nonconformance-local-media-v1.37.3.csv)
+keeps each first pass. The [attempt log](../../compat/nonconformance-local-media-attempts-v1.37.3.csv)
+retains all 47 earlier attempts and 56 from this run.
+
+| Cases | Observations |
+| --- | --- |
+| 2013 and 2014 · H01 → E121 | The Pod link pointed to the assigned loop and the global record matched the device and Pod UID. Both survived the worker stop and cleared after restart. The independent check verified the record contents because the upstream find command only checks its exit status before deletion. |
+| 2044 and 2045 · H01 → E124 | The full ext4 mount and the Pod's local subPath bind were visible while the worker was stopped. Both disappeared after restart. |
+| 39 repeats | The remaining E121–E125 cases passed again. Cases 2015 and 2054 read their original data after the worker PID changed. Cases 2029–2032 produced the expected subPath configuration errors. |
+| 2033 · failed | Upstream found and detached the bind. The main mount remained. After 12 retries the stop through `crictl` failed at `test/e2e/storage/testsuites/subpath.go:1154`. Both driver and checker exited 1. Direct crun exposes no CRI endpoint and the guest lacked `crictl`. Retry when registered local media can use a real CRI runtime. |
+| 2585 · unrun | Retain the mounted-directory restriction and require proof of the advertised capacity before expansion. |
+
+The API stayed available in all four deletion tests. Both forced deletions
+completed during the outage. The two graceful requests began while stopped
+and completed after restart with a 30-second grace period. A separate crun
+control detached a bind, observed its absence, stopped only the reader and
+verified a new container and PID, a restored bind and the original marker
+in the same Pod on the same disk. The kernel reused the mount ID. This
+control earns no upstream credit.
+
+Use the [local plan extract](13a-local-media-plan-v1.37.3.csv) and
+[fixture settings](13a-local-media-fixtures-v1.37.3.csv) with the
+[registration guide](../local-volumes.md#dedicated-local-devices-on-linux).
+The extracts cover the 43 credited cases. Use the complete plan for
+`--plan`. Three isolated Fedora 45 KVM clusters each had three 1-vCPU,
+512 MiB nodes with 8 GiB OS and data disks and a dedicated 1 GiB scratch
+disk at `/tmp`. The bundled WireGuard fixture used enforcing SELinux,
+crun 1.29.1 and separate Ubuntu drivers running unmodified v1.37.3,
+provider local, seed 137003 and one test process. The locked musl debug
+build matched the Mac archive and all 355 source files. All 45 distinct
+focused tests and five scratch tests passed.
+
+The observer sampled 56 PVs, including 43 matching ext4 UUIDs and full
+mounts, 11 raw publications and two mismatch or unused controls. No raw
+device showed ext4. Editing the private launcher's memory check mid-run
+caused exit 127 after green JUnit and checker results for 2015, 2029–2032
+and 2609–2615. The ledger marks these 12 attempts unverified. Fresh drivers
+and new PVs passed all 12. All 15 checker replays matched. All nine nodes
+passed cleanup before destruction. No owned guests, loops, mounts, mappings,
+keys, tunnels or listeners remained.
+
+Private Fedora evidence under `litek8s-media2.bBLVbp9o/evidence` includes
+`attempts.jsonl`, `outages.jsonl`, `publications.jsonl`, `binaries`,
+`inputs.sha256` and `mirror-check` for the image digests. The SHA-256 of
+the 496-file checksum manifest is
+`8c0055f6968fe62186406029a19b3ca8edb2c6edaff08cd6b17a8b1f3bf9588a`.
+
 ### Checkpoint
 
-**1,689 litek8s candidates, 9 active reviews, 0 exclusions awaiting confirmation and 0 unclassified cases.**
-Of 941 campaign passes, 113 overlap the 861 credited
+**1,693 litek8s candidates, 5 active reviews, 0 exclusions awaiting confirmation and 0 unclassified cases.**
+Of 945 campaign passes, 113 overlap the 861 credited
 [historical passes](../../compat/NONCONFORMANCE.md). Of the original
-1,777 cases, 722 have new passes and 1,055 have scope decisions.
+1,777 cases, 726 have new passes and 1,051 have scope decisions.
 These figures span revisions. No full sweep ran.
 
 | Original backlog | Cases |
 | --- | ---: |
-| New passes | 722 |
+| New passes | 726 |
 | Missing fixture or platform | 636 |
-| Unsupported capability | 110 |
+| Unsupported capability | 106 |
 | Excluded combination | 168 |
 | Optional feature disabled by default | 89 |
 | Missing component | 37 |
 | Legacy, unconditional skip or removed API | 15 |
 | **Total** | **1,777** |
 
-Of the 1,055 scope decisions, 1,046 remain confirmed. The 9 active reviews cover
-6 native local PV cases, 2 NFS cases and
+Of the 1,051 scope decisions, 1,046 remain confirmed. The 5 active reviews cover
+2 native local PV cases, 2 NFS cases and
 [1011](#device-cleanup-under-partial-failure) pending an
 independent reservation that survives force-deletion.
 
@@ -7111,11 +7163,11 @@ all 159 cached reports. These checks do not certify the release build.
 | Route | With a pass | Without a pass | Total |
 | --- | ---: | ---: | ---: |
 | Bundled | 1,133 | 45 | 1,178 |
-| Extended | 556 | 23 | 579 |
-| Planned subtotal | 1,689 | 68 | 1,757 |
-| Review | 0 | 987 | 987 |
+| Extended | 560 | 23 | 583 |
+| Planned subtotal | 1,693 | 68 | 1,761 |
+| Review | 0 | 983 | 983 |
 
-Of 1,219 reopened cases, 342 have new passes (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones, 29 E-SEL, 1 E-CSI-CRI, 4 E-CSI-restart, 28 E-local-restart, 8 E-NFS-restart, 4 E-iSCSI-restart, 11 E-SEL-metrics, 3 E-SEL-status, 102 native NFS, 39 native local).
+Of 1,219 reopened cases, 346 have new passes (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones, 29 E-SEL, 1 E-CSI-CRI, 4 E-CSI-restart, 28 E-local-restart, 8 E-NFS-restart, 4 E-iSCSI-restart, 11 E-SEL-metrics, 3 E-SEL-status, 102 native NFS, 43 native local).
 Only 1011 remains under review among the 31 P0 failures. All 23 previously open B18
 cases have verified bundled passes on `300eaf6d`.
 
