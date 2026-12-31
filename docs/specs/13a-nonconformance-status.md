@@ -7131,26 +7131,104 @@ Private Fedora evidence under `litek8s-media2.bBLVbp9o/evidence` includes
 the 496-file checksum manifest is
 `8c0055f6968fe62186406029a19b3ca8edb2c6edaff08cd6b17a8b1f3bf9588a`.
 
+### Native iSCSI verification
+
+On 2026-12-31 all **61 original cases passed, including all 39 P0 cases**.
+The earlier Pending claims and the separate pre-attached SELinux results
+for 1997–2000 remain in the record. None of the 61 had a previous live
+pass or P0 failure. All 159 CI observations per case were unspecified.
+The [case ledger](../../compat/nonconformance-iscsi-v1.37.3.csv) and
+[69 attempts](../../compat/nonconformance-iscsi-attempts-v1.37.3.csv)
+distinguish 61 first passes, four repeats, two failures and two unverified
+results. Nothing was skipped or left unrun.
+
+| Step | Cases | What ran |
+| --- | ---: | --- |
+| E126 | 46 | Inline 1955 and 1957, then static 1994 and 1996, kept the stock filesystem across injector and reader sessions. Checked file sizes, checksums, execution, concurrent access, subPaths, mode rejection and unused claims. |
+| E127 | 5 | 1972 used a raw device. 1965 and 1967 shared it. 1970 emitted FailedMount and 1971 ran without mapping. No raw formatting. |
+| E128 | 3 | 1958 and 1959 removed the Pod link and global record after deletion during the outage. 1960 read the seeded data after restart. Verified the actual record because upstream only checks the initial find exit code. |
+| E129 | 5 | 1950, 1951, 1989 and 1990 removed both mounts after the worker returned. 2001 read back the original bytes. |
+| E130 | 2 | 1939 and 1978 used real crictl stops. The original labeled parent stayed mounted. Unique subPath mount IDs changed from 2147486553 to 2147486884 and from 2147485842 to 2147486173 respectively. Both containers restarted in the same Pod. |
+
+Use the [plan extract](13a-iscsi-plan-v1.37.3.csv),
+[fixtures](13a-iscsi-fixtures-v1.37.3.csv) and
+[worker guide](../runtime-integrations.md#native-iscsi-on-linux).
+The matching v1.37.3 driver ran one process with seed 137003 on a fresh
+Ubuntu arm64 VM per selection. 20 reports reproduced their checker results.
+Check live JUnit with DryRun=false, both exits, actual backing and cleanup.
+The local provider used SSH and a separate agent aliased as kubelet.service.
+The API stayed at PID 1239 while the worker changed from 1278 through
+eight restarts to 29277. Other runs used skeleton.
+
+* The Ubuntu worker first rejected the injector's requested SELinux level
+  in 1955 and 1957. Both attempts failed before data assertions. Enforcing
+  Fedora 45 with container-selinux 2.251.0 resolved the prerequisite.
+* In 2008 a temporary bind exposing the real Pod directory for E128 also
+  mirrored a filesystem mount outside the worker root. The worker correctly
+  refused sharing. Removed the fixture mirror while preserving mount 457.
+  Credit comes from a clean repeat. The first green 1939 lacked an independent
+  detach trace. Only the traced retry counts.
+* On `5b3aaf44` crun 1.29.1 earned 58 first passes. On `3458bfb1` crun added
+  2008 and repeated 1955, 1957, 1972 and 2006. Containerd 2.3.5 with runtime
+  CNI, runc 1.5.2 and crictl 1.37.0 added 1939 and 1978. CRI used a fresh
+  node directory to initialize the runtime profile before moving the stopped,
+  empty worker to /var/lib/kubelet. The container bind lacked the worker's
+  nosuid and nodev flags. Use direct crun when these are required.
+
+These Linux arm64 results used private QEMU/HVF networks on the Mac.
+The linked Fedora host did not provide shell access. Repeat on amd64 KVM
+before claiming that platform. Each of four Fedora clusters had three
+1-vCPU, 512 MiB guests with 8 GiB OS and data disks. Verified the running
+executable and shim. The stock privileged volume/iscsi:2.7 target supplied
+a 126877696-byte ext2 LUN behind loopback-only access. Checked its LIO
+mapping, IQN, LUN, file size and UUID before installing each scoped grant
+and manual TCP node record. Used iscsi-initiator-utils 6.2.1.12, iscsid,
+iscsi_tcp and udev. No external storage was involved.
+
+An independent Ubuntu target and initiator used two 64 MiB scratch LUNs.
+A durable marker survived logout and login. Five Pods shared session 7.
+After three deletions and a worker restart from PID 2928 to 4380 the two
+remaining Pods kept their UIDs and container IDs, read the original data
+and could not write. The raw bytes survived a new session. A foreign
+session remained connected after the Pod was rejected. These controls
+earn no upstream credit. Verified cleanup before destroying the guests,
+including all owned sessions, mappings, grants, targets, disks and tunnels.
+
+| Linux arm64 input | SHA-256 |
+| --- | --- |
+| Fedora Cloud 45-1.4 | `1632acc8bc14d45b6c9596a0acc71b070d3748d1abdcf1a519be5c983bb0286c` |
+| Ubuntu 24.04 | `988fa609ca9078ab9374d7574adb0c86ff108340a1afd24e1131018dcf9fb6c5` |
+| v1.37.3 test archive | `cf465aeedf7385879e94e57f512d08502ec4f51d6b41fe8e60502382517eb8da` |
+| kubectl | `da160b41491cc5c5e575d78bb665810fb900f70fad666d834094b24ec56d304f` |
+| Target on crun | `cfa45170d9fede9404dce92532bceb66155b3bafda45d2e13532d3781f5ebdac` |
+| Target on containerd | `618c8a744485351dd18e3394b62dc2e7d1dfe3d974a5015e15bb606c811725d8` |
+| Shim | `a27ebb2b12cde9866ff7a82c0cd5b084833e7a9308ba3d9a0f36acb8429f3120` |
+
+The attempt ledger records the locked musl debug binary and JUnit digests.
+Private reports, publication traces, controls and teardown logs are under
+`target/spec13a/iscsi-tvppfpaq`. The 306-file checksum manifest hashes to
+`8b556d831cb4bb113906f0fb8b267ce160706c1c064b449266cbddb3548787e7`.
+
 ### Checkpoint
 
-**1,693 litek8s candidates, 5 active reviews, 0 exclusions awaiting confirmation and 0 unclassified cases.**
+**1,754 litek8s candidates, 5 active reviews, 0 exclusions awaiting confirmation and 0 unclassified cases.**
 Of 945 campaign passes, 113 overlap the 861 credited
 [historical passes](../../compat/NONCONFORMANCE.md). Of the original
-1,777 cases, 726 have new passes and 1,051 have scope decisions.
+1,777 cases, 787 have new passes and 990 have scope decisions.
 These figures span revisions. No full sweep ran.
 
 | Original backlog | Cases |
 | --- | ---: |
-| New passes | 726 |
+| New passes | 787 |
 | Missing fixture or platform | 636 |
-| Unsupported capability | 106 |
+| Unsupported capability | 45 |
 | Excluded combination | 168 |
 | Optional feature disabled by default | 89 |
 | Missing component | 37 |
 | Legacy, unconditional skip or removed API | 15 |
 | **Total** | **1,777** |
 
-Of the 1,051 scope decisions, 1,046 remain confirmed. The 5 active reviews cover
+Of the 990 scope decisions, 985 remain confirmed. The 5 active reviews cover
 2 native local PV cases, 2 NFS cases and
 [1011](#device-cleanup-under-partial-failure) pending an
 independent reservation that survives force-deletion.
@@ -7163,11 +7241,11 @@ all 159 cached reports. These checks do not certify the release build.
 | Route | With a pass | Without a pass | Total |
 | --- | ---: | ---: | ---: |
 | Bundled | 1,133 | 45 | 1,178 |
-| Extended | 560 | 23 | 583 |
-| Planned subtotal | 1,693 | 68 | 1,761 |
-| Review | 0 | 983 | 983 |
+| Extended | 621 | 23 | 644 |
+| Planned subtotal | 1,754 | 68 | 1,822 |
+| Review | 0 | 922 | 922 |
 
-Of 1,219 reopened cases, 346 have new passes (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones, 29 E-SEL, 1 E-CSI-CRI, 4 E-CSI-restart, 28 E-local-restart, 8 E-NFS-restart, 4 E-iSCSI-restart, 11 E-SEL-metrics, 3 E-SEL-status, 102 native NFS, 43 native local).
+Of 1,219 reopened cases, 407 have new passes (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones, 29 E-SEL, 1 E-CSI-CRI, 4 E-CSI-restart, 28 E-local-restart, 8 E-NFS-restart, 4 E-iSCSI-restart, 11 E-SEL-metrics, 3 E-SEL-status, 102 native NFS, 43 native local, 61 native iSCSI).
 Only 1011 remains under review among the 31 P0 failures. All 23 previously open B18
 cases have verified bundled passes on `300eaf6d`.
 

@@ -7640,26 +7640,112 @@ Las pruebas privadas en `litek8s-media2.bBLVbp9o/evidence` de Fedora incluyen
 del manifiesto de 496 archivos es
 `8c0055f6968fe62186406029a19b3ca8edb2c6edaff08cd6b17a8b1f3bf9588a`.
 
+### Verificación de iSCSI nativo
+
+El 2026-12-31 pasaron los **61 casos originales, incluidos los 39 P0**.
+Se conservan las solicitudes anteriores en estado Pending y los resultados
+de SELinux con dispositivos ya conectados de 1997–2000. Ninguno de los
+61 casos tenía un éxito local previo ni un fallo P0. Las 159 observaciones
+de CI por caso carecían de resultado específico. El [registro de casos](../../../compat/nonconformance-iscsi-v1.37.3.csv)
+y los [69 intentos](../../../compat/nonconformance-iscsi-attempts-v1.37.3.csv)
+distinguen 61 primeros éxitos, cuatro repeticiones, dos fallos y dos
+resultados sin verificar. No hubo omisiones ni casos sin ejecutar.
+
+| Paso | Casos | Ejecución |
+| --- | ---: | --- |
+| E126 | 46 | Primero 1955 y 1957 con volúmenes en línea, después 1994 y 1996 con PV estáticos. El sistema de archivos original persistió entre las sesiones de escritura y lectura. Se comprobaron tamaños, sumas de verificación, ejecución, acceso simultáneo, subPath, rechazo de modos incompatibles y solicitudes sin usar. |
+| E127 | 5 | 1972 usó un dispositivo de bloques. 1965 y 1967 lo compartieron. 1970 produjo FailedMount y 1971 se ejecutó sin asignar el dispositivo. No se formateó ningún volumen de bloques. |
+| E128 | 3 | En 1958 y 1959 desaparecieron el enlace del Pod y el registro global tras el borrado durante la interrupción. 1960 leyó los datos después del reinicio. Se comprobó el registro porque la prueba original solo verifica el código de salida inicial de find. |
+| E129 | 5 | En 1950, 1951, 1989 y 1990 se retiraron ambos montajes al volver el agente. 2001 leyó los bytes originales. |
+| E130 | 2 | 1939 y 1978 usaron paradas reales con crictl. El montaje principal etiquetado permaneció activo. Los identificadores únicos de subPath cambiaron de 2147486553 a 2147486884 y de 2147485842 a 2147486173, respectivamente. Cada contenedor se reinició en el mismo Pod. |
+
+Consulta el [extracto del plan](../../specs/13a-iscsi-plan-v1.37.3.csv),
+los [entornos](../../specs/13a-iscsi-fixtures-v1.37.3.csv) y la
+[guía del agente](../runtime-integrations.md#iscsi-nativo-en-linux).
+El ejecutor v1.37.3 usó un proceso, semilla 137003 y una VM Ubuntu arm64
+nueva para cada selección. Se reprodujeron los resultados del verificador
+en 20 informes. Comprueba JUnit con DryRun=false, ambos códigos de salida,
+el medio real y la limpieza. El proveedor local usó SSH y un agente
+independiente con alias kubelet.service. La API mantuvo el PID 1239 durante
+ocho reinicios del agente, que pasó del PID 1278 al 29277. El resto usó
+skeleton.
+
+* El nodo Ubuntu rechazó el nivel SELinux que solicitó el inyector en
+  1955 y 1957. Ambos intentos fallaron antes de comprobar los datos.
+  Fedora 45 con SELinux en modo obligatorio y container-selinux 2.251.0
+  cumplió el requisito.
+* En 2008, un montaje temporal que exponía el directorio real de Pods para
+  E128 también replicó el sistema de archivos fuera de la raíz del agente.
+  El agente rechazó correctamente el uso compartido. Se retiró la réplica
+  conservando el montaje 457. Solo cuenta la repetición limpia. El primer
+  éxito de 1939 carecía de una traza independiente del desmontaje. Solo
+  cuenta el segundo intento con traza.
+* En `5b3aaf44`, crun 1.29.1 sumó 58 primeros éxitos. En `3458bfb1`, crun
+  añadió 2008 y repitió 1955, 1957, 1972 y 2006. Containerd 2.3.5 con CNI
+  del runtime, runc 1.5.2 y crictl 1.37.0 añadió 1939 y 1978. CRI inicializó
+  el perfil en un directorio nuevo antes de trasladar los datos del agente
+  detenido y sin Pods a /var/lib/kubelet. El montaje del contenedor perdió
+  las opciones nosuid y nodev del nodo. Usa crun si son necesarias.
+
+Estos resultados de Linux arm64 proceden de redes privadas QEMU/HVF en
+el Mac. No se pudo acceder al intérprete de órdenes del equipo Fedora
+vinculado. Repite las pruebas en KVM amd64 antes de acreditar esa plataforma.
+Cada uno de los cuatro clústeres Fedora tenía tres invitados de 1 vCPU,
+512 MiB y discos de sistema y datos de 8 GiB cada uno. Se verificaron el
+ejecutable en uso y el shim. El destino privilegiado original
+volume/iscsi:2.7 ofreció un LUN ext2 de 126877696 bytes accesible solo por
+la interfaz de bucle local. Se comprobaron la asignación LIO, IQN, LUN,
+tamaño del archivo y UUID antes de instalar cada autorización y registro
+TCP manual. Se usaron iscsi-initiator-utils 6.2.1.12, iscsid, iscsi_tcp y
+udev. No se usó almacenamiento externo.
+
+Un destino y un iniciador Ubuntu independientes usaron dos LUN temporales
+de 64 MiB. El marcador persistió después de cerrar y volver a abrir la
+sesión. Cinco Pods compartieron la sesión 7. Tras tres eliminaciones y el
+reinicio del agente del PID 2928 al 4380, los dos Pods restantes conservaron
+sus UID e identificadores de contenedor, leyeron los datos originales y
+no pudieron escribir. Los bytes del volumen de bloques persistieron en
+otra sesión. Una sesión ajena siguió conectada tras el rechazo del Pod.
+Estos controles no suman éxitos. Se verificó la limpieza de sesiones,
+asignaciones, autorizaciones y destinos propios antes de destruir los
+invitados, discos y túneles.
+
+| Componente Linux arm64 | SHA-256 |
+| --- | --- |
+| Fedora Cloud 45-1.4 | `1632acc8bc14d45b6c9596a0acc71b070d3748d1abdcf1a519be5c983bb0286c` |
+| Ubuntu 24.04 | `988fa609ca9078ab9374d7574adb0c86ff108340a1afd24e1131018dcf9fb6c5` |
+| Archivo de pruebas v1.37.3 | `cf465aeedf7385879e94e57f512d08502ec4f51d6b41fe8e60502382517eb8da` |
+| kubectl | `da160b41491cc5c5e575d78bb665810fb900f70fad666d834094b24ec56d304f` |
+| Destino con crun | `cfa45170d9fede9404dce92532bceb66155b3bafda45d2e13532d3781f5ebdac` |
+| Destino con containerd | `618c8a744485351dd18e3394b62dc2e7d1dfe3d974a5015e15bb606c811725d8` |
+| Shim | `a27ebb2b12cde9866ff7a82c0cd5b084833e7a9308ba3d9a0f36acb8429f3120` |
+
+El registro de intentos incluye las sumas de los binarios musl de depuración
+con dependencias fijadas y de JUnit. Los informes privados, trazas, controles
+y registros de limpieza están en `target/spec13a/iscsi-tvppfpaq`. El SHA-256
+del manifiesto de 306 archivos es
+`8b556d831cb4bb113906f0fb8b267ce160706c1c064b449266cbddb3548787e7`.
+
 ### Punto de control
 
-**1.693 candidatos de litek8s, 5 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos sin clasificar.**
+**1.754 candidatos de litek8s, 5 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos sin clasificar.**
 De los 945 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
-casos iniciales, 726 tienen éxitos nuevos y 1.051 una decisión de alcance.
+casos iniciales, 787 tienen éxitos nuevos y 990 una decisión de alcance.
 Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 
 | Casos pendientes al inicio | Casos |
 | --- | ---: |
-| Éxitos nuevos | 726 |
+| Éxitos nuevos | 787 |
 | Falta el entorno o la plataforma | 636 |
-| Capacidad no admitida | 106 |
+| Capacidad no admitida | 45 |
 | Combinación excluida | 168 |
 | Función opcional desactivada de forma predeterminada | 89 |
 | Falta un componente | 37 |
 | Legado, omisión incondicional o API retirada | 15 |
 | **Total** | **1.777** |
 
-De las 1.051 decisiones de alcance, 1.046 siguen confirmadas. Continúan en revisión
+De las 990 decisiones de alcance, 985 siguen confirmadas. Continúan en revisión
 2 casos de PV locales nativos, 2 casos NFS y el
 [1011](#limpieza-de-dispositivos-ante-fallos-parciales), pendiente de que
 una reserva independiente sobreviva a la eliminación forzada.
@@ -7673,11 +7759,11 @@ Estas comprobaciones no certifican la versión final.
 | Ruta | Con éxito | Sin éxito | Total |
 | --- | ---: | ---: | ---: |
 | Integrada | 1.133 | 45 | 1.178 |
-| Ampliada | 560 | 23 | 583 |
-| Subtotal planificado | 1.693 | 68 | 1.761 |
-| Revisión | 0 | 983 | 983 |
+| Ampliada | 621 | 23 | 644 |
+| Subtotal planificado | 1.754 | 68 | 1.822 |
+| Revisión | 0 | 922 | 922 |
 
-De los 1.219 casos reabiertos, 346 tienen nuevos éxitos (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones, 29 E-SEL, 1 E-CSI-CRI, 4 E-CSI-restart, 28 E-local-restart, 8 E-NFS-restart, 4 E-iSCSI-restart, 11 E-SEL-metrics, 3 E-SEL-status, 102 de NFS nativo, 43 de PV locales nativos).
+De los 1.219 casos reabiertos, 407 tienen nuevos éxitos (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones, 29 E-SEL, 1 E-CSI-CRI, 4 E-CSI-restart, 28 E-local-restart, 8 E-NFS-restart, 4 E-iSCSI-restart, 11 E-SEL-metrics, 3 E-SEL-status, 102 de NFS nativo, 43 de PV locales nativos. 61 de iSCSI nativo).
 De los 31 fallos P0, solo 1011 sigue en revisión. Los 23 casos B18 previamente
 abiertos cuentan con éxitos integrados verificados en `300eaf6d`.
 
