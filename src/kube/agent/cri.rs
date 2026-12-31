@@ -551,6 +551,7 @@ impl CriPods {
             MountSource::HostPath {
                 subpath: Some(_), ..
             } => bail!(runtime::DAEMON_HOST_SUBPATH_LIMIT),
+            MountSource::LocalMedia { .. } => bail!("local media require crun"),
             MountSource::Nfs { noexec: true, .. } => bail!("CRI cannot request a noexec bind"),
             MountSource::Image { .. } => bail!("image volumes require the crun runtime"),
             MountSource::GuestMemory { .. } => bail!("guest memory volumes require the microVM runtime"),

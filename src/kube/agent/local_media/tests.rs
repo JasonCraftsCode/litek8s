@@ -188,6 +188,15 @@ async fn filesystem_lifecycle() -> Result<()> {
         assert_eq!(one.target.metadata()?.gid(), 123);
         let two = disk.mount("two", false)?;
         assert_eq!(fs::read(two.target.join("data"))?, b"local");
+        let reader = disk.mount("reader", true)?;
+        assert_eq!(fs::read(reader.target.join("data"))?, b"local");
+        assert_eq!(
+            fs::write(reader.target.join("data"), b"bad")
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EROFS)
+        );
+        filesystem::unpublish(&disk.pod("reader"))?;
         let first = one.target.metadata()?.dev();
         drop(one);
         let recovered = disk.mount("one", false)?;

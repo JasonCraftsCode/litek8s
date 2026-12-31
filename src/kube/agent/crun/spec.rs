@@ -53,6 +53,7 @@ pub(crate) struct User {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum MountKind {
     Bind,
+    LocalMedia,
     Nfs { noexec: bool },
     #[cfg(any(all(target_os = "linux", target_arch = "x86_64"), test))]
     GuestMemory,
@@ -576,7 +577,7 @@ fn mounts(p: &BundleParams) -> Vec<Value> {
     for m in user {
         let target = clean_target(&m.target);
         let mount = match m.kind {
-            MountKind::Bind | MountKind::Nfs { .. } => {
+            MountKind::Bind | MountKind::LocalMedia | MountKind::Nfs { .. } => {
                 use crate::kube::agent::runtime::Propagation;
                 let propagation = match m.propagation {
                     Propagation::Private => "rprivate",
@@ -584,11 +585,11 @@ fn mounts(p: &BundleParams) -> Vec<Value> {
                     Propagation::Bidirectional => "rshared",
                 };
                 let mut options = vec!["rbind", propagation];
-                if let MountKind::Nfs { noexec } = m.kind {
+                if matches!(m.kind, MountKind::Nfs { .. } | MountKind::LocalMedia) {
                     options.extend(["nosuid", "nodev"]);
-                    if noexec {
-                        options.push("noexec");
-                    }
+                }
+                if let MountKind::Nfs { noexec: true } = m.kind {
+                    options.push("noexec");
                 }
                 if m.read_only {
                     options.push("ro");
@@ -921,6 +922,20 @@ mod tests {
         // mountPropagation: HostToContainer is a slave mount.
         let ate = mounts.iter().find(|m| m["destination"] == "/var/lib/ate").unwrap();
         assert_eq!(ate["options"], json!(["rbind", "rslave"]));
+    }
+
+    #[test]
+    fn local_media_preserves_node_restrictions_inside_the_container() {
+        let image = ImageConfig { cmd: Some(vec!["sh".into()]), ..Default::default() };
+        let spec = ContainerSpec::default();
+        let mut p = params(&spec, &image);
+        p.mounts.push(ResolvedMount {
+            source: "/node/volume".into(), target: "/data".into(), kind: MountKind::LocalMedia,
+            read_only: true, propagation: Default::default(),
+        });
+        let config = config(&p).unwrap();
+        let mount = config["mounts"].as_array().unwrap().iter().find(|m| m["destination"] == "/data").unwrap();
+        assert_eq!(mount["options"], json!(["rbind", "rprivate", "nosuid", "nodev", "ro"]));
     }
 
     #[test]

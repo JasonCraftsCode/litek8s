@@ -1050,12 +1050,17 @@ impl CrunPods {
                     }
                     (path.clone(), spec::MountKind::Bind)
                 }
-                MountSource::HostPath { path, subpath, .. } => {
+                MountSource::HostPath { path, subpath, .. } | MountSource::LocalMedia { path, subpath } => {
                     let source = match subpath {
                         Some(_) => subpath::target(bundle, index).to_string_lossy().into_owned(),
                         None => path.clone(),
                     };
-                    (source, spec::MountKind::Bind)
+                    let kind = if matches!(&m.source, MountSource::LocalMedia { .. }) {
+                        spec::MountKind::LocalMedia
+                    } else {
+                        spec::MountKind::Bind
+                    };
+                    (source, kind)
                 }
                 MountSource::Nfs { path, noexec } => (path.clone(), spec::MountKind::Nfs { noexec: *noexec }),
                 MountSource::ExistingBind(path) => {

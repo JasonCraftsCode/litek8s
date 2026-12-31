@@ -3881,11 +3881,9 @@ impl<R: PodRuntime> Worker<R> {
                 #[cfg(target_os = "linux")]
                 Prepared::Media { publication, .. } => {
                     publication.verify(publication.identity().0).map_err(|e| format!("{e:#}"))?;
-                    let path = publication.target.to_str().ok_or("non-UTF8 local mount")?.to_owned();
-                    if sub.is_empty() {
-                        MountSource::Bind(path)
-                    } else {
-                        MountSource::HostPath { path, subpath: Some(sub), create_dir: false }
+                    MountSource::LocalMedia {
+                        path: publication.target.to_str().ok_or("non-UTF8 local mount")?.to_owned(),
+                        subpath: (!sub.is_empty()).then_some(sub),
                     }
                 }
                 #[cfg(target_os = "linux")]

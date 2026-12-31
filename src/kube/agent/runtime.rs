@@ -178,6 +178,8 @@ pub enum MountSource {
     Bind(String),
     /// A verified native mount or a pinned subPath. Never mkdir the source.
     Nfs { path: String, noexec: bool },
+    /// A registered ext4 publication. Preserve node restrictions on remount.
+    LocalMedia { path: String, subpath: Option<String> },
     /// A node path with an optional subPath that must be pinned before launch.
     HostPath { path: String, subpath: Option<String>, create_dir: bool },
     /// A bind source provided by a device plugin, which must already exist.
@@ -1150,6 +1152,7 @@ fn docker_mount(m: &MountSpec) -> Result<Mount> {
             (MountTypeEnum::BIND, Some(path.clone()), None)
         }
         MountSource::ExistingBind(path) => (MountTypeEnum::BIND, Some(path.clone()), None),
+        MountSource::LocalMedia { .. } => bail!("local media require crun"),
         MountSource::Nfs { .. } => bail!("NFS requires crun or containerd"),
         MountSource::Image { .. } => bail!("image volumes require the crun runtime"),
         MountSource::GuestMemory { .. } => bail!("guest memory volumes require the microVM runtime"),

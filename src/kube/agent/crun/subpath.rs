@@ -41,7 +41,7 @@ pub(super) fn prepare(bundle: &Path, mounts: &[MountSpec]) -> Result<()> {
             path,
             subpath: Some(subpath),
             ..
-        } = &mount.source
+        } | MountSource::LocalMedia { path, subpath: Some(subpath) } = &mount.source
         {
             bind(Path::new(path), Path::new(subpath), &target(bundle, index), false)?;
         } else if let MountSource::Image { path, subpath: Some(subpath) } = &mount.source {

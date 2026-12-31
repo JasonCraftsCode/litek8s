@@ -182,9 +182,13 @@ impl Intent {
         Ok((root, id))
     }
 
-    fn shared(&self, pods: &Path) -> Result<bool> {
+    fn shared(&self, pods: &Path) -> Result<Option<File>> {
         let table = fs::read(mount_slot::MOUNTINFO)?;
-        let mut found = false;
+        let mut found = None;
+        let bundles = pods
+            .parent()
+            .context("missing node root")?
+            .join("crun/containers");
         for line in table.split(|&b| b == b'\n') {
             if line.split(|&b| b == b' ').nth(2) != Some(self.disk.device.as_bytes()) {
                 continue;
@@ -193,6 +197,20 @@ impl Intent {
                 .next()
                 .context("invalid local mount")?;
             let target = mount_slot::mount_path(&point);
+            // crun pins subpaths below the private container bundle. They
+            // cannot authorize sharing; only a verified root below pods can.
+            if let Ok(slot) = target.strip_prefix(&bundles) {
+                let parts: Vec<_> = slot.iter().collect();
+                ensure!(
+                    parts.len() == 3
+                        && parts[1] == "volume-subpaths"
+                        && parts[2]
+                            .to_str()
+                            .is_some_and(|s| s.parse::<usize>().is_ok()),
+                    "unexpected bundle mount"
+                );
+                continue;
+            }
             let relative = target
                 .strip_prefix(pods)
                 .context("local device mounted outside agent")?;
@@ -206,8 +224,10 @@ impl Intent {
                 old.disk == self.disk && (self.gid.is_none() || old.gid == self.gid),
                 "incompatible local consumer"
             );
-            old.root(target)?;
-            found = true;
+            let (root, _) = old.root(target)?;
+            if !old.read_only || found.is_none() {
+                found = Some(root);
+            }
         }
         Ok(found)
     }
@@ -305,7 +325,7 @@ pub(in crate::kube::agent) fn publish(
             .context("missing pods directory")?
             .canonicalize()?,
     )?;
-    if shared {
+    if shared.is_some() {
         local_device::check_ext4(&file, &intent.disk.uuid)?;
     } else {
         ensure!(!mounted, "unexpected mount at local target");
@@ -314,13 +334,17 @@ pub(in crate::kube::agent) fn publish(
     active(&cancel)?;
     if !mounted {
         intent.disk.verify(&file)?;
-        intent.mount(&file, &target)?;
+        if read_only && let Some(root) = &shared {
+            clone_read_only(root, &target)?;
+        } else {
+            intent.mount(&file, &target)?;
+        }
     }
     let (root, mount) = intent.root(&target)?;
     let done = dir.join("initialized");
     if !done.try_exists()? {
         if let Some(group) = group
-            && (!shared || mounted)
+            && (shared.is_none() || mounted)
         {
             volume_group::apply_filesystem_group(&root, group)?;
         }
@@ -428,4 +452,62 @@ impl Publication {
         );
         Ok(())
     }
+}
+
+// ext4 rejects a second mount with a conflicting superblock read-only
+// flag. Restrict a detached clone before attaching it to the reader's slot.
+fn clone_read_only(root: &File, target: &Path) -> Result<()> {
+    use std::os::fd::FromRawFd;
+    mount_slot::ensure_unmounted_tree(target)?;
+    ensure!(target.read_dir()?.next().is_none(), "occupied local target");
+    let path = CString::new(target.as_os_str().as_encoded_bytes())?;
+    // SAFETY: root is pinned, with no recursive clone of nested mounts.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_open_tree,
+            root.as_raw_fd(),
+            c"".as_ptr(),
+            libc::OPEN_TREE_CLONE | libc::OPEN_TREE_CLOEXEC | libc::AT_EMPTY_PATH as u32,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error()).context("clone local mount");
+    }
+    // SAFETY: open_tree returned a new descriptor.
+    let tree = unsafe { File::from_raw_fd(fd as i32) };
+    let attr = libc::mount_attr {
+        attr_set: libc::MOUNT_ATTR_RDONLY | libc::MOUNT_ATTR_NODEV | libc::MOUNT_ATTR_NOSUID,
+        attr_clr: 0,
+        propagation: 0,
+        userns_fd: 0,
+    };
+    // SAFETY: attr and the detached tree live through the syscall.
+    if unsafe {
+        libc::syscall(
+            libc::SYS_mount_setattr,
+            tree.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH,
+            &attr,
+            size_of::<libc::mount_attr>(),
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error()).context("restrict local mount");
+    }
+    // SAFETY: both the detached tree and the destination are live.
+    if unsafe {
+        libc::syscall(
+            libc::SYS_move_mount,
+            tree.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            libc::MOVE_MOUNT_F_EMPTY_PATH,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error()).context("publish local reader");
+    }
+    Ok(())
 }
