@@ -24,6 +24,7 @@ case ${1:-} in
             kube::agent::local_media::tests::filesystem_lifecycle
             kube::agent::local_media::tests::filesystem_refusals
             kube::agent::local_media::tests::preformatted_control
+            kube::agent::local_media::tests::online_growth
         )
         ;;
     nfs)

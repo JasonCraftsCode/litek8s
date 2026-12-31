@@ -31,6 +31,8 @@ struct Assignment {
     uuid: String,
     #[serde(default)]
     format_blank: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    grow_to: Option<u64>,
 }
 
 fn device_number(rdev: u64) -> String {
@@ -80,7 +82,13 @@ impl Assignment {
         }
         let sectors: u64 = fs::read_to_string(sys.join("size"))?.trim().parse()?;
         ensure!(
-            self.bytes > 0 && sectors.checked_mul(512) == Some(self.bytes),
+            self.bytes > 0
+                && sectors
+                    .checked_mul(512)
+                    .is_some_and(|size| size == self.bytes
+                        || self.mode == "Filesystem"
+                            && size > self.bytes
+                            && self.grow_to == Some(size)),
             "disk capacity changed"
         );
         Ok(())

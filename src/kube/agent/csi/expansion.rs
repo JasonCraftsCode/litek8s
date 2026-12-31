@@ -313,7 +313,7 @@ fn bound_filesystem(
     Some((claim, pv, pod, exclusive))
 }
 
-fn finish(status: &mut Value, capacity: &Value) {
+pub(in crate::kube::agent) fn finish(status: &mut Value, capacity: &Value) {
     // The external resizer owns allocatedResources. The confirmed filesystem
     // size is the allocation the node actually expanded, not a larger PV.
     status["capacity"]["storage"] = capacity.clone();

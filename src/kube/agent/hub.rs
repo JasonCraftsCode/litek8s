@@ -2141,6 +2141,7 @@ fn lookup_for_session(
         // Inline CSI may add its finalizer on the first attempt. Retry
         // against the protected Pod before returning its credentials.
         let mutates = resource == "podcertificaterequests/create"
+            || resource == super::local_resize::RESOURCE
             || resource == crate::kube::controllers::csi::stage::RESOURCE
             || resource == super::csi::expansion::RESOURCE && super::csi::expansion::is_report(name);
         let Some(fence) = session_fence(api, node, uid, credential_fence) else { return (None, true) };
@@ -2300,6 +2301,7 @@ fn lookup_fenced(
         crate::kube::controllers::csi::stage::RESOURCE
             if api.integrations().enable_csi && namespace.is_empty() && identity.is_none() =>
                 crate::kube::controllers::csi::stage::report(api, node, name, fence),
+        super::local_resize::RESOURCE => super::local_resize::handle(api, node, namespace, scoped.as_ref()?, name, fence),
         super::csi::expansion::RESOURCE if api.integrations().enable_csi => super::csi::expansion::handle(api, node, namespace, name, fence),
         "csi-inline-volume-context" if api.integrations().enable_csi => super::csi::server::inline_volume_context_fenced(api, node, namespace, name, fence),
         // `name`: a `clusterTrustBundle` projection (JSON).

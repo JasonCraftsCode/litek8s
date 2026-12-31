@@ -541,7 +541,7 @@ pub(crate) async fn run<R: PodRuntime>(
             if !w.terminal {
                 let had_volumes = w.volumes.is_some();
                 w.step().await;
-                if agent.csi.is_some() && !had_volumes && w.volumes.is_some() {
+                if !had_volumes && w.volumes.is_some() {
                     resize_at = Some(Instant::now());
                 }
                 if matches!(w.phase(), "Succeeded" | "Failed") {
@@ -615,9 +615,7 @@ pub(crate) async fn run<R: PodRuntime>(
                             if !w.pending_exits.is_empty() {
                                 w.exit_retry_at = Some(Instant::now());
                             }
-                            if agent.csi.is_some() {
-                                resize_at.get_or_insert_with(Instant::now);
-                            }
+                            resize_at.get_or_insert_with(Instant::now);
                         }
                         continue;
                     }
@@ -681,7 +679,10 @@ pub(crate) async fn run<R: PodRuntime>(
             _ = sleep_until(resize_at) => {
                 resize_at = None;
                 if let Some(volumes) = &w.volumes {
-                    if super::csi::expansion::reconcile(&agent, &w.pod, volumes).await {
+                    let retry = super::csi::expansion::reconcile(&agent, &w.pod, volumes).await;
+                    #[cfg(target_os = "linux")]
+                    let retry = super::local_resize::reconcile(&agent, &w.pod, volumes).await || retry;
+                    if retry {
                         resize_at = Some(Instant::now() + resize_backoff);
                         resize_backoff = (2 * resize_backoff).min(Duration::from_secs(60));
                     } else {
@@ -695,7 +696,7 @@ pub(crate) async fn run<R: PodRuntime>(
                 }
                 // Reconnected: send the full status again.
                 w.last_sent = None;
-                if !w.terminal && agent.csi.is_some() && w.volumes.is_some() {
+                if !w.terminal && w.volumes.is_some() {
                     resize_at = Some(Instant::now());
                 }
             }

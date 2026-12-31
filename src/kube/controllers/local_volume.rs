@@ -1024,7 +1024,14 @@ pub(super) fn bind(api: &ApiState, claim: &Value, mut pv: Value) -> Result<(), A
     let mut status = bound["status"].clone();
     status["phase"] = json!("Bound");
     status["accessModes"] = pv["spec"]["accessModes"].clone();
-    status["capacity"] = pv["spec"]["capacity"].clone();
+    // A change to the advertised local device size is not evidence of
+    // filesystem growth. The attached node confirms the allocation.
+    if !(static_local(&pv) && filesystem(&pv)
+        && Path::new(s(&pv, "/spec/local/path")).parent() == Some(Path::new("/dev"))
+        && s(&bound, "/status/phase") == "Bound" && !status["capacity"]["storage"].is_null())
+    {
+        status["capacity"] = pv["spec"]["capacity"].clone();
+    }
     util::write_status(api, "", "persistentvolumeclaims", &bound, status)
 }
 

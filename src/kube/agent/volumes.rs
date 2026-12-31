@@ -125,8 +125,8 @@ pub(super) fn block_devices(
 
 #[derive(Debug, Clone)]
 pub(crate) struct ClaimMount {
-    name: String,
-    claim_uid: String,
+    pub(super) name: String,
+    pub(super) claim_uid: String,
     pub(super) pv_uid: String,
     pub(crate) read_only: bool,
     pub(super) supplemental_gid: Option<u32>,

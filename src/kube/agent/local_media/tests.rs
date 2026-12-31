@@ -39,6 +39,7 @@ impl Loop {
                 mode: "Block".into(),
                 uuid: String::new(),
                 format_blank: false,
+                grow_to: None,
             },
         };
         let file = File::open(&disk.assignment.path)?;
@@ -267,6 +268,44 @@ async fn preformatted_control() -> Result<()> {
         let again = disk.mount("three", true)?;
         assert_eq!(fs::read(again.target.join("data"))?, b"preformatted");
         filesystem::unpublish(&disk.pod("three"))?;
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn online_growth() -> Result<()> {
+    tokio::task::spawn_blocking(|| -> Result<()> {
+        let mut disk = Loop::filesystem()?;
+        let new_size = 30 << 20;
+        disk.assignment.grow_to = Some(new_size);
+        disk.register()?;
+        let publication = disk.mount("one", false)?;
+        fs::write(publication.target.join("probe"), b"retained")?;
+        assert!(publication.grow(new_size).is_err());
+        assert!(publication.grow(10 << 20).is_err());
+        disk.verify_owner()?;
+        let image = disk.root.path().join("image");
+        ensure!(image.metadata()?.len() == 20 << 20, "wrong initial size");
+        OpenOptions::new()
+            .write(true)
+            .open(&image)?
+            .set_len(new_size)?;
+        ensure!(
+            Command::new("losetup")
+                .arg("-c")
+                .arg(&disk.assignment.path)
+                .status()?
+                .success(),
+            "refresh scratch loop"
+        );
+        publication.grow(new_size)?;
+        publication.grow(new_size)?;
+        assert_eq!(fs::read(publication.target.join("probe"))?, b"retained");
+        filesystem::unpublish(&disk.pod("one"))?;
+        let again = disk.mount("two", true)?;
+        assert_eq!(fs::read(again.target.join("probe"))?, b"retained");
+        filesystem::unpublish(&disk.pod("two"))?;
         Ok(())
     })
     .await?

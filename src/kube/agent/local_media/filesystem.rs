@@ -109,7 +109,11 @@ impl Assignment {
             "foreign or ambiguous disk signatures"
         );
         ensure!(
-            !read_only && self.format_blank && (16 << 20..=256 << 20).contains(&self.bytes),
+            !read_only
+                && self.format_blank
+                && file.metadata()?.file_type().is_block_device()
+                && disk_bytes(file)? == self.bytes
+                && (16 << 20..=256 << 20).contains(&self.bytes),
             "blank formatting requires an assigned writable 16–256 MiB disk"
         );
         check_blank(&disk, self.bytes, cancel)?;
@@ -350,4 +354,78 @@ pub(in crate::kube::agent) fn unpublish(pod: &Path) -> Result<()> {
         }
     }
     mount_slot::ensure_unmounted_tree(&base)
+}
+
+fn disk_bytes(file: &File) -> Result<u64> {
+    let mut size = 0_u64;
+    // SAFETY: BLKGETSIZE64 writes a u64 to the supplied buffer.
+    if unsafe { libc::ioctl(file.as_raw_fd(), 0x80081272u32 as _, &mut size) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(size)
+}
+
+fn ext4_size(file: &File) -> Result<(u64, u64)> {
+    let mut sb = [0u8; 340];
+    file.read_exact_at(&mut sb, 1024)?;
+    let field =
+        |offset: usize| u32::from_le_bytes(sb[offset..offset + 4].try_into().unwrap()) as u64;
+    ensure!(field(24) <= 6, "invalid ext4 block size");
+    let block = 1024u64 << field(24);
+    let count = field(4) | (field(336) << 32);
+    Ok((
+        count.checked_mul(block).context("invalid ext4 size")?,
+        block,
+    ))
+}
+
+impl Publication {
+    pub(in crate::kube::agent) fn growth_enabled(&self) -> bool {
+        self.intent.disk.grow_to.is_some()
+    }
+
+    pub(in crate::kube::agent) fn grow(&self, bytes: u64) -> Result<()> {
+        let disk = &self.intent.disk;
+        ensure!(
+            !self.intent.read_only && disk.grow_to == Some(bytes) && bytes > disk.bytes,
+            "growth requires explicit authorization for the requested size"
+        );
+        let pod = self
+            .target
+            .ancestors()
+            .nth(3)
+            .context("invalid publication")?;
+        let (_lock, now, file) = assigned(pod, &disk.pv_uid, &disk.path, "Filesystem")?;
+        let (root, id) = self.intent.root(&self.target)?;
+        ensure!(
+            id == self.mount && now == *disk && disk_bytes(&file)? == bytes,
+            "unexpected growth device or capacity"
+        );
+        local_device::check_ext4(&file, &disk.uuid)?;
+        let (before, block) = ext4_size(&file)?;
+        ensure!(
+            bytes % block == 0 && (before == disk.bytes || before == bytes),
+            "unexpected ext4 size"
+        );
+        if before < bytes {
+            let blocks = bytes / block;
+            // SAFETY: EXT4_IOC_RESIZE_FS consumes a u64 block count. This
+            // operates on the pinned writable mount, never a reopened path.
+            if unsafe { libc::ioctl(root.as_raw_fd(), 0x40086610, &blocks) } != 0 {
+                return Err(std::io::Error::last_os_error())
+                    .context("grow mounted ext4 filesystem");
+            }
+        }
+        // SAFETY: the mounted root remains open throughout sync and readback.
+        if unsafe { libc::syncfs(root.as_raw_fd()) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        now.verify(&file)?;
+        local_device::check_ext4(&file, &now.uuid)?;
+        ensure!(
+            ext4_size(&file)?.0 == bytes && self.intent.root(&self.target)?.1 == id,
+            "ext4 growth not confirmed"
+        );
+        Ok(())
+    }
 }
