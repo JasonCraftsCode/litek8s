@@ -19,7 +19,12 @@ case ${1:-} in
         : "${LITEK8S_MEDIA_SCRATCH:?Set the disposable guest scratch mount}"
         if ((EUID != 0)); then runner=(sudo -n); fi
         runner+=(unshare --mount --propagation private env "LITEK8S_MEDIA_SCRATCH=$LITEK8S_MEDIA_SCRATCH")
-        tests=(kube::agent::local_media::tests::raw_lifecycle)
+        tests=(
+            kube::agent::local_media::tests::raw_lifecycle
+            kube::agent::local_media::tests::filesystem_lifecycle
+            kube::agent::local_media::tests::filesystem_refusals
+            kube::agent::local_media::tests::preformatted_control
+        )
         ;;
     nfs)
         [[ $(uname -s) == Linux ]] || { echo "NFS tests require Linux" >&2; exit 1; }

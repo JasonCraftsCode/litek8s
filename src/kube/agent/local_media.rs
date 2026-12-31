@@ -15,6 +15,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::registered;
+pub(super) mod filesystem;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -26,6 +27,10 @@ struct Assignment {
     device: String,
     bytes: u64,
     mode: String,
+    #[serde(default)]
+    uuid: String,
+    #[serde(default)]
+    format_blank: bool,
 }
 
 fn device_number(rdev: u64) -> String {
@@ -118,7 +123,10 @@ fn assigned(pod: &Path, uid: &str, path: &Path, mode: &str) -> Result<(File, Ass
     lock.try_lock().context("local disk preparation busy")?;
     let assignment: Assignment = serde_json::from_reader(&lock)?;
     ensure!(
-        assignment.pv_uid == uid && assignment.path == path && assignment.mode == mode,
+        assignment.pv_uid == uid
+            && assignment.path == path
+            && assignment.mode == mode
+            && (mode != "Block" || assignment.uuid.is_empty() && !assignment.format_blank),
         "wrong PV, device or volume mode"
     );
     let file = File::open(format!("/proc/self/fd/{}", node.as_raw_fd()))?;

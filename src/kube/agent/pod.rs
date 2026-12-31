@@ -3129,6 +3129,8 @@ impl<R: PodRuntime> Worker<R> {
                     #[cfg(target_os = "linux")]
                     Prepared::Nfs { publication, claim: Some(claim) } => json!(["nfs", publication.export, claim.pv_uid, claim.read_only]),
                     #[cfg(target_os = "linux")]
+                    Prepared::Media { publication, claim } => json!(["local-ext4", publication.identity(), claim.pv_uid, claim.read_only]),
+                    #[cfg(target_os = "linux")]
                     Prepared::Device { publication, claim } => json!(["device", publication.identity(), claim.pv_uid, claim.read_only]),
                     Prepared::Static { path, host_path_type, claim, .. } => json!(["static", path, host_path_type, claim.read_only]),
                     Prepared::Csi { path, read_only, .. } => json!(["csi", path.to_string_lossy(), read_only]),
@@ -3158,6 +3160,8 @@ impl<R: PodRuntime> Worker<R> {
             let expected = match prepared {
                 #[cfg(target_os = "linux")]
                 Prepared::Nfs { publication, .. } if !subpath => publication.target.clone(),
+                #[cfg(target_os = "linux")]
+                Prepared::Media { publication, .. } if !subpath => publication.target.clone(),
                 #[cfg(target_os = "linux")]
                 Prepared::Device { publication, .. } if !subpath => publication.target.clone(),
                 Prepared::Static { path, .. } if !subpath => PathBuf::from(path),
@@ -3871,6 +3875,16 @@ impl<R: PodRuntime> Worker<R> {
                     MountSource::Nfs {
                         path: path.to_str().ok_or("non-UTF8 NFS mount")?.to_owned(),
                         noexec: publication.export.options.iter().any(|o| o == "noexec"),
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                Prepared::Media { publication, .. } => {
+                    publication.verify(publication.identity().0).map_err(|e| format!("{e:#}"))?;
+                    let path = publication.target.to_str().ok_or("non-UTF8 local mount")?.to_owned();
+                    if sub.is_empty() {
+                        MountSource::Bind(path)
+                    } else {
+                        MountSource::HostPath { path, subpath: Some(sub), create_dir: false }
                     }
                 }
                 #[cfg(target_os = "linux")]

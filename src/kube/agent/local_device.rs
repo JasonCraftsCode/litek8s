@@ -26,7 +26,7 @@ struct Device {
     iscsi: Option<IscsiTarget>,
 }
 
-fn check_ext4(file: &File, uuid: &str) -> Result<()> {
+pub(super) fn check_ext4(file: &File, uuid: &str) -> Result<()> {
     // s_magic and s_uuid in the primary ext4 superblock. Mount with an
     // explicit filesystem type, never probe or format unrecognized media.
     let mut sb = [0; 120];

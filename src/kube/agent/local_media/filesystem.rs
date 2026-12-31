@@ -1,0 +1,353 @@
+//! Prepare only dedicated whole disks. Keep the formatter away from the
+//! device: it builds a private regular file while we hold the exclusive open.
+use std::{ffi::CString, os::unix::fs::FileExt, time::Duration};
+
+use super::super::{
+    local_device, mount_slot, runtime::FilesystemGroup, volume_group, volumes::checked_dir,
+};
+use super::*;
+use tokio::sync::watch;
+
+const SLOTS: &str = "media-volumes";
+
+fn fd_path(file: &File) -> String {
+    format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd())
+}
+
+fn active(cancel: &watch::Receiver<bool>) -> Result<()> {
+    ensure!(
+        !*cancel.borrow() && cancel.has_changed().is_ok(),
+        "disk preparation cancelled"
+    );
+    Ok(())
+}
+
+// Called on a blocking thread. Helpers receive fixed arguments and a pinned
+// file, never a path from a manifest. No shell or inherited terminal.
+fn helper(
+    program: &str,
+    args: &[&str],
+    file: &File,
+    cancel: &watch::Receiver<bool>,
+) -> Result<String> {
+    active(cancel)?;
+    let mut stop = cancel.clone();
+    let mut command = tokio::process::Command::new(program);
+    command
+        .args(args)
+        .arg(fd_path(file))
+        .kill_on_drop(true)
+        .stdin(std::process::Stdio::null());
+    let output = tokio::runtime::Handle::current().block_on(async {
+        tokio::select! {
+            _ = stop.wait_for(|v| *v) => anyhow::bail!("disk preparation cancelled"),
+            result = tokio::time::timeout(Duration::from_secs(30), command.output()) =>
+                result.context("local disk tool timeout")?.context("execute local disk tool"),
+        }
+    })?;
+    ensure!(
+        output.status.success() && output.stderr.is_empty(),
+        "{program} failed or reported a warning"
+    );
+    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+}
+
+fn check_blank(file: &File, bytes: u64, cancel: &watch::Receiver<bool>) -> Result<()> {
+    let mut buf = vec![0; 1024 * 1024];
+    let mut offset = 0;
+    while offset < bytes {
+        active(cancel)?;
+        let n = (bytes - offset).min(buf.len() as u64) as usize;
+        file.read_exact_at(&mut buf[..n], offset)
+            .context("scan entire local disk")?;
+        ensure!(
+            buf[..n].iter().all(|&b| b == 0),
+            "nonzero data on unrecognized media"
+        );
+        offset += n as u64;
+    }
+    Ok(())
+}
+
+impl Assignment {
+    fn prepare(
+        &self,
+        file: &File,
+        dir: &Path,
+        read_only: bool,
+        cancel: &watch::Receiver<bool>,
+    ) -> Result<()> {
+        let uuid = &self.uuid;
+        ensure!(
+            uuid.len() == 36
+                && uuid.bytes().enumerate().all(|(i, b)| {
+                    if matches!(i, 8 | 13 | 18 | 23) {
+                        b == b'-'
+                    } else {
+                        b.is_ascii_hexdigit()
+                    }
+                }),
+            "expected ext4 UUID"
+        );
+        let disk = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_EXCL)
+            .open(fd_path(file))
+            .context("local disk already in use")?;
+        self.verify(&disk)?;
+        let signatures = helper(
+            "wipefs",
+            &["--noheadings", "--output", "TYPE"],
+            &disk,
+            cancel,
+        )?;
+        if signatures == "ext4" {
+            return local_device::check_ext4(&disk, uuid);
+        }
+        ensure!(
+            signatures.is_empty(),
+            "foreign or ambiguous disk signatures"
+        );
+        ensure!(
+            !read_only && self.format_blank && (16 << 20..=256 << 20).contains(&self.bytes),
+            "blank formatting requires an assigned writable 16–256 MiB disk"
+        );
+        check_blank(&disk, self.bytes, cancel)?;
+        let image = tempfile::tempfile_in(dir)?;
+        image.set_len(self.bytes)?;
+        helper(
+            "mkfs.ext4",
+            &["-q", "-U", uuid, "-E", "nodiscard"],
+            &image,
+            cancel,
+        )?;
+        local_device::check_ext4(&image, uuid)?;
+        self.verify(&disk)?;
+        check_blank(&disk, self.bytes, cancel)?;
+        active(cancel)?;
+        // Once committed, finish the bounded copy even if the Pod goes away.
+        // Publish the primary superblock last. A torn copy with other data
+        // and no superblock will fail the full zero scan on recovery.
+        let writer = OpenOptions::new().write(true).open(fd_path(&disk))?;
+        self.verify(&writer)?;
+        let mut buf = vec![0; 1024 * 1024];
+        let mut end = self.bytes;
+        while end > 4096 {
+            let start = end.saturating_sub(buf.len() as u64).max(4096);
+            let chunk = &mut buf[..(end - start) as usize];
+            image.read_exact_at(chunk, start)?;
+            writer.write_all_at(chunk, start)?;
+            end = start;
+        }
+        writer.sync_all()?;
+        image.read_exact_at(&mut buf[..4096], 0)?;
+        writer.write_all_at(&buf[..4096], 0)?;
+        writer.sync_all()?;
+        local_device::check_ext4(&disk, uuid)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+struct Intent {
+    disk: Assignment,
+    read_only: bool,
+    gid: Option<u32>,
+}
+
+impl Intent {
+    fn root(&self, target: &Path) -> Result<(File, u64)> {
+        let (root, id) = mount_slot::open_publish_root(target)?;
+        let meta = root.metadata()?;
+        ensure!(
+            meta.ino() == 2 && device_number(meta.dev()) == self.disk.device,
+            "wrong ext4 mount root"
+        );
+        let mut stat = std::mem::MaybeUninit::uninit();
+        // SAFETY: fstatvfs initializes the buffer on success.
+        if unsafe { libc::fstatvfs(root.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // SAFETY: the syscall succeeded.
+        let flags = unsafe { stat.assume_init() }.f_flag;
+        ensure!(
+            flags & libc::ST_NODEV != 0
+                && flags & libc::ST_NOSUID != 0
+                && (flags & libc::ST_RDONLY != 0) == self.read_only,
+            "local mount flags changed"
+        );
+        Ok((root, id))
+    }
+
+    fn shared(&self, pods: &Path) -> Result<bool> {
+        let table = fs::read(mount_slot::MOUNTINFO)?;
+        let mut found = false;
+        for line in table.split(|&b| b == b'\n') {
+            if line.split(|&b| b == b' ').nth(2) != Some(self.disk.device.as_bytes()) {
+                continue;
+            }
+            let (_, point) = mount_slot::mount_points(line)
+                .next()
+                .context("invalid local mount")?;
+            let target = mount_slot::mount_path(&point);
+            let relative = target
+                .strip_prefix(pods)
+                .context("local device mounted outside agent")?;
+            let parts: Vec<_> = relative.iter().collect();
+            ensure!(
+                parts.len() == 4 && parts[1] == SLOTS && parts[3] == "mount",
+                "foreign device mount"
+            );
+            let old = read_intent(target)?;
+            ensure!(
+                old.disk == self.disk && (self.gid.is_none() || old.gid == self.gid),
+                "incompatible local consumer"
+            );
+            old.root(target)?;
+            found = true;
+        }
+        Ok(found)
+    }
+
+    fn mount(&self, file: &File, target: &Path) -> Result<()> {
+        mount_slot::ensure_unmounted_tree(target)?;
+        ensure!(target.read_dir()?.next().is_none(), "occupied local target");
+        let from = CString::new(fd_path(file))?;
+        let to = CString::new(target.as_os_str().as_encoded_bytes())?;
+        let flags =
+            libc::MS_NODEV | libc::MS_NOSUID | if self.read_only { libc::MS_RDONLY } else { 0 };
+        // SAFETY: pinned device and C strings remain live through mount.
+        if unsafe {
+            libc::mount(
+                from.as_ptr(),
+                to.as_ptr(),
+                c"ext4".as_ptr(),
+                flags,
+                std::ptr::null(),
+            )
+        } != 0
+        {
+            return Err(std::io::Error::last_os_error()).context("mount local ext4 filesystem");
+        }
+        Ok(())
+    }
+}
+
+fn read_intent(target: &Path) -> Result<Intent> {
+    Ok(serde_json::from_slice(&fs::read(
+        target
+            .parent()
+            .context("invalid local target")?
+            .join("intent.json"),
+    )?)?)
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Publication {
+    pub(in crate::kube::agent) target: PathBuf,
+    intent: Intent,
+    mount: u64,
+}
+
+impl Publication {
+    pub(in crate::kube::agent) fn identity(&self) -> (&Path, &str, u64) {
+        (
+            &self.intent.disk.path,
+            &self.intent.disk.uuid,
+            self.intent.disk.diskseq,
+        )
+    }
+
+    pub(in crate::kube::agent) fn verify(&self, path: &Path) -> Result<()> {
+        let pod = self
+            .target
+            .ancestors()
+            .nth(3)
+            .context("invalid publication")?;
+        let (_lock, now, file) = assigned(pod, &self.intent.disk.pv_uid, path, "Filesystem")?;
+        ensure!(
+            now == self.intent.disk && self.intent.root(&self.target)?.1 == self.mount,
+            "local filesystem changed"
+        );
+        local_device::check_ext4(&file, &now.uuid)
+    }
+}
+
+pub(in crate::kube::agent) fn publish(
+    pod: &Path,
+    name: &str,
+    uid: &str,
+    path: &Path,
+    read_only: bool,
+    group: Option<FilesystemGroup>,
+    cancel: watch::Receiver<bool>,
+) -> Result<Publication> {
+    active(&cancel)?;
+    ensure!(registered::component(name), "invalid volume name");
+    let base = pod.join(SLOTS);
+    checked_dir(pod, &base)?;
+    let guard = File::open(&base)?;
+    guard.try_lock().context("local publication busy")?;
+    let (_lock, disk, file) = assigned(pod, uid, path, "Filesystem")?;
+    let intent = Intent {
+        disk,
+        read_only,
+        gid: group.map(|g| g.gid),
+    };
+    let target = registered::record(pod, SLOTS, name, &intent)?;
+    let dir = target.parent().unwrap();
+    let mounted = mount_slot::is_mounted(&fs::read(mount_slot::MOUNTINFO)?, &target);
+    let shared = intent.shared(
+        &pod.parent()
+            .context("missing pods directory")?
+            .canonicalize()?,
+    )?;
+    if shared {
+        local_device::check_ext4(&file, &intent.disk.uuid)?;
+    } else {
+        ensure!(!mounted, "unexpected mount at local target");
+        intent.disk.prepare(&file, dir, read_only, &cancel)?;
+    }
+    active(&cancel)?;
+    if !mounted {
+        intent.disk.verify(&file)?;
+        intent.mount(&file, &target)?;
+    }
+    let (root, mount) = intent.root(&target)?;
+    let done = dir.join("initialized");
+    if !done.try_exists()? {
+        if let Some(group) = group
+            && (!shared || mounted)
+        {
+            volume_group::apply_filesystem_group(&root, group)?;
+        }
+        File::create_new(done)?.sync_all()?;
+        File::open(dir)?.sync_all()?;
+    }
+    Ok(Publication {
+        target,
+        intent,
+        mount,
+    })
+}
+
+pub(in crate::kube::agent) fn unpublish(pod: &Path) -> Result<()> {
+    let base = pod.join(SLOTS);
+    ensure!(
+        pod.symlink_metadata()?.is_dir() && base.symlink_metadata()?.is_dir(),
+        "invalid media directory"
+    );
+    let guard = File::open(&base)?;
+    guard
+        .try_lock()
+        .context("local publication still running")?;
+    for entry in base.read_dir()? {
+        let entry = entry?;
+        ensure!(entry.file_type()?.is_dir(), "invalid local volume slot");
+        let target = entry.path().join("mount");
+        if mount_slot::is_mounted(&fs::read(mount_slot::MOUNTINFO)?, &target) {
+            read_intent(&target)?.root(&target)?;
+            super::super::crun::sys::unmount_image_volume(&target)?;
+        }
+    }
+    mount_slot::ensure_unmounted_tree(&base)
+}

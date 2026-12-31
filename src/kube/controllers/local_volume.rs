@@ -353,7 +353,8 @@ fn checked_source(pv: &Value) -> Option<Backing<'_>> {
             if affinity.is_some()
                 && source
                     .get("fsType")
-                    .is_none_or(|value| value.is_null() || value == "") =>
+                    .is_none_or(|value| value.is_null() || value == ""
+                        || value == "ext4" && filesystem(pv) && host_path.parent() == Some(Path::new("/dev"))) =>
         {
             "Directory"
         }

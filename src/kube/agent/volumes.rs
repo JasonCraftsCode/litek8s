@@ -43,6 +43,8 @@ pub(crate) enum Prepared {
     #[cfg(target_os = "linux")]
     Nfs { publication: super::nfs::Publication, claim: Option<ClaimMount> },
     #[cfg(target_os = "linux")]
+    Media { publication: super::local_media::filesystem::Publication, claim: ClaimMount },
+    #[cfg(target_os = "linux")]
     Device { publication: super::local_device::Publication, claim: ClaimMount },
     Static {
         path: String,
@@ -136,7 +138,7 @@ impl Prepared {
         match self {
             Self::Named { claim, .. } | Self::Csi { claim, .. } | Self::CsiBlock { claim, .. } => claim.as_ref(),
             #[cfg(target_os = "linux")]
-            Self::Device { claim, .. } | Self::LocalBlock { claim, .. } => Some(claim),
+            Self::Device { claim, .. } | Self::Media { claim, .. } | Self::LocalBlock { claim, .. } => Some(claim),
             #[cfg(target_os = "linux")]
             Self::Nfs { claim, .. } => claim.as_ref(),
             Self::Static { claim, .. } => Some(claim),
@@ -696,6 +698,9 @@ impl<R: PodRuntime> Agent<R> {
         let source = local_mount_source(&pv, &pvc, &node)?;
         match (prepared, source) {
             #[cfg(target_os = "linux")]
+            (Prepared::Media { publication, .. }, Backing::Path { path, .. }) if pv["spec"]["local"].is_object() =>
+                publication.verify(Path::new(path)).map_err(|e| format!("{e:#}")),
+            #[cfg(target_os = "linux")]
             (Prepared::Device { publication, .. }, Backing::Iscsi(target)) if publication.iscsi.as_ref()==Some(&target) =>
                 publication.verify(&publication.source).map_err(|e| e.to_string()),
             #[cfg(target_os = "linux")]
@@ -927,6 +932,33 @@ impl<R: PodRuntime> Agent<R> {
         }
         let volume_node = self.current_volume_node().await?;
         let backing = local_mount_source(&pv_obj, &pvc, &volume_node)?;
+        #[cfg(target_os = "linux")]
+        if let Backing::Path { path, .. } = &backing
+            && pv_obj["spec"]["local"].is_object() && !super::selinux::enabled()
+            && std::fs::symlink_metadata(path).is_ok_and(|m| std::os::unix::fs::FileTypeExt::is_block_device(&m.file_type()))
+        {
+            if self.runtime().scheme() != "crun" || local_volume::recorded_volume_uid(&pvc) != binding.pv_uid
+                || !super::registered::component(uid) || util::is_deleting(&pv_obj) || util::is_deleting(&pvc) {
+                return Err("local filesystem requires a live crun binding".into());
+            }
+            let cancel = self.workers.lock().unwrap().get_mut(uid)
+                .map(|worker| worker.cancel_boot.get_or_insert_with(|| tokio::sync::watch::channel(false).0).subscribe())
+                .ok_or("local volume Pod worker is gone")?;
+            let dir = self.config().root_dir.join("pods").join(uid);
+            let name = s(volume, "/name").to_owned();
+            let path = PathBuf::from(path);
+            let group = filesystem_group(pod, read_only)?;
+            let pv_uid = binding.pv_uid.clone();
+            let publication = tokio::task::spawn_blocking(move ||
+                super::local_media::filesystem::publish(&dir, &name, &pv_uid, &path, read_only, group, cancel))
+                .await.map_err(|e| e.to_string())?.map_err(|e| format!("{e:#}"))?;
+            self.track_claim(uid, crate::obs::node::ClaimRef { namespace: ns.to_string(), claim: claim.to_string(),
+                path: publication.target.clone(), capacity: capacity.map(|c| c as u64), usage: None, block: false });
+            return Ok(Prepared::Media { publication, claim: binding });
+        }
+        if pv_obj["spec"]["local"]["fsType"] == "ext4" {
+            return Err("explicit ext4 requires an assigned local block device".into());
+        }
         #[cfg(target_os = "linux")]
         if matches!(self.runtime().scheme(), "crun" | "containerd") && super::selinux::enabled() {
             let device = match &backing {
