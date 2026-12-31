@@ -228,12 +228,15 @@ def requirements(row):
     if gate:
         return gate
     if fixture := iscsi_fixture(i):
+        if fixture.endswith("-disruption"):
+            return ("fixture", "Native iSCSI with CRI recovery",
+                    "Use a dedicated Linux containerd worker with crictl and --node-dir=/var/lib/kubelet. "
+                    "Verify the authorized upstream LUN, detached and restored subPath, unchanged root mount, "
+                    "container restart and final logout.")
         note = ("Use a dedicated Linux crun guest, the privileged upstream target and open-iscsi. "
                 "Check authorization, target, session, LUN, actual publication and final logout. ")
         if fixture.endswith("-restart"):
             note += "Verify SSH, independent worker restart, PID change and recovery. "
-        if fixture.endswith("-disruption"):
-            note += "Verify subPath detach and replacement. "
         return "fixture", "Native iSCSI", note + ("Never format Block." if "-block" in fixture else
                                                 "Require the original filesystem and UUID.")
     if fixture := local_media_fixture(i):

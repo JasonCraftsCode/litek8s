@@ -78,7 +78,7 @@ class RegressionReview(unittest.TestCase):
         self.assertEqual({r["id"] for r in iscsi}, original)
         self.assertEqual(sum(r["priority"] == "P0" for r in iscsi), 39)
         self.assertEqual({r["ci_unspecified"] for r in iscsi}, {159})
-        self.assertEqual({r["review_state"] for r in iscsi}, {"active"})
+        self.assertEqual({r["review_state"] for r in iscsi}, {"credited"})
         self.assertEqual({int(r["id"]) for r in review.read("catalog")
                           if (review.catalog.selection_fixture(r) or "").startswith("native-iscsi")}, original)
         local = [r for r in queue if r["area"] == "Local volumes"]
@@ -147,6 +147,44 @@ class RegressionReview(unittest.TestCase):
                 self.assertEqual(row["state"], row["prior_scope"])
                 self.assertFalse(row["pass_revision"])
                 self.assertTrue(row["evidence"] and row["reason"] and row["reopen"])
+
+    def test_native_iscsi_inventory_and_live_credit(self):
+        catalog = review.read("catalog")
+        original = {r["id"]: r for r in review.revisit(review.read("revisit"), review.review())
+                    if r["area"] == "iSCSI"}
+        cases = review.read("iscsi")
+        attempts = review.read("iscsi-attempts")
+        self.assertEqual(len(cases), len(original))
+        self.assertEqual({int(c["id"]) for c in cases}, original.keys())
+        self.assertEqual({c["outcome"] for c in cases}, {"passed"})
+        self.assertEqual(sum(c["priority"] == "P0" and c["outcome"] == "passed" for c in cases), 39)
+        for a in attempts:
+            i = int(a["id"])
+            self.assertIn(i, original)
+            self.assertEqual(a["phase"], catalog[i]["phase"])
+            self.assertEqual(a["runtime"], "containerd" if i in (1939, 1978) else "crun")
+            self.assertIn(a["outcome"], {"passed", "failed", "unverified", "repeat"})
+            for key in ("build_sha256", "junit_sha256"):
+                self.assertRegex(a[key], r"^[0-9a-f]{64}$")
+            if a["outcome"] in ("passed", "repeat"):
+                self.assertEqual((a["driver"], a["checker"]), ("0", "0"))
+                self.assertGreater(float(a["seconds"]), 0)
+                if review.catalog.selection_fixture(catalog[i]).endswith("-restart"):
+                    self.assertEqual(a["provider"], "local")
+        for c in cases:
+            i = int(c["id"])
+            records = [a for a in attempts if a["id"] == c["id"]]
+            self.assertEqual(len(records), int(c["attempts"]))
+            self.assertEqual(c["priority"], original[i]["priority"])
+            self.assertEqual(c["fixture"], "E-" + review.catalog.selection_fixture(catalog[i]))
+            self.assertEqual(c["pass_revision"], original[i]["pass_revision"])
+            self.assertTrue(records)
+            if i in (1939, 2008):
+                self.assertEqual(records[0]["outcome"], "unverified")
+            self.assertEqual(original[i]["pass_config"], c["fixture"])
+            self.assertEqual([a["revision"] for a in records if a["outcome"] == "passed"], [c["pass_revision"]])
+            if i in (1955, 1957):
+                self.assertEqual(records[0]["outcome"], "failed")
 
     def test_local_media_credit_requires_a_clean_live_attempt(self):
         rows = review.review()
@@ -415,7 +453,7 @@ class RegressionReview(unittest.TestCase):
         for i in (1961, 2007, 2330, 2378, 2445):
             self.assertEqual(rows[i]["state"], "pattern")
         for i in (1965, 2008, 2329, 2395, 2387, 2450):
-            self.assertEqual(rows[i]["state"], "capability" if i in (1965, 2008) else "candidate")
+            self.assertEqual(rows[i]["state"], "candidate")
             self.assertEqual(rows[i]["assessed"], "incompatible")
             self.assertIn("drivers/in_tree.go", rows[i]["evidence"])
         self.assertEqual(rows[1965]["ci_unspecified"], 159)
