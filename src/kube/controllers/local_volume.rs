@@ -262,8 +262,7 @@ pub(crate) fn backing(pv: &Value) -> Option<Backing<'_>> {
     checked_source(pv)
 }
 
-// A Block claim naming a specific static local PV can bind without granting
-// the agent a mount source. Reuse path and affinity validation without any I/O.
+// Binding never grants a filesystem source or authorizes device I/O.
 fn static_block(pv: &Value) -> bool {
     volume_mode(pv) == "Block"
         && provisioner(pv).is_empty()
@@ -272,6 +271,11 @@ fn static_block(pv: &Value) -> bool {
             || static_local(pv)
                 && !Path::new(s(pv, "/spec/local/path")).starts_with("/var/lib/litek8s/volumes")
                 && matches!(checked_source(pv), Some(Backing::Path { .. })))
+}
+
+// Only native local devices participate in automatic Block selection.
+fn local_block(pv: &Value) -> bool {
+    static_local(pv) && static_block(pv)
 }
 
 fn prebound_block(pv: &Value, claim: &Value) -> bool {
@@ -682,7 +686,7 @@ pub(super) fn selects_static_volume(claim: &Value) -> bool {
         && claim["spec"]["dataSource"].is_null()
         && claim["spec"]["dataSourceRef"].is_null()
         && claim["spec"]["volumeAttributesClassName"].is_null()
-        && filesystem(claim)
+        && matches!(volume_mode(claim), "Filesystem" | "Block")
         && !binding_completed(claim)
         && !util::is_deleting(claim)
 }
@@ -699,6 +703,7 @@ pub(super) fn available_static_volume(pv: &Value) -> bool {
         && provisioner(pv).is_empty()
         && !util::is_deleting(pv)
         && (is_local(pv) && matches!(backing(pv), Some(Backing::Path { .. }))
+            || local_block(pv)
             || filesystem(pv) && nfs_export(pv).is_some()
             || iscsi_target(pv).is_some())
 }
@@ -915,8 +920,9 @@ fn fits_claim(pv: &Value, claim: &Value) -> bool {
         .pointer("/spec/capacity/storage")
         .and_then(quantity::milli_of);
     let modes = pv.pointer("/spec/accessModes").and_then(Value::as_array);
-    (s(pv, "/spec/storageClassName") == s(claim, "/spec/storageClassName")
-        || static_nfs_reservation(pv, claim))
+    volume_mode(pv) == volume_mode(claim)
+        && (s(pv, "/spec/storageClassName") == s(claim, "/spec/storageClassName")
+            || static_nfs_reservation(pv, claim))
         && want.is_some_and(|want| capacity.is_some_and(|capacity| capacity >= want))
         && claim
             .pointer("/spec/accessModes")
@@ -943,6 +949,7 @@ pub(super) fn bind(api: &ApiState, claim: &Value, mut pv: Value) -> Result<(), A
         Some(Backing::Managed(node)) if filesystem(claim) => Some(node.to_owned()),
         Some(_) if filesystem(claim) => None,
         None if prebound_block(&pv, claim) => None,
+        None if local_block(&pv) && selects_static_volume(claim) && fits_claim(&pv, claim) => None,
         _ => return Ok(()),
     };
     let free = pv["spec"]["claimRef"].is_null();

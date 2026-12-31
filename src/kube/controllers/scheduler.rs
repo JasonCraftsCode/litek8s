@@ -770,13 +770,6 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
         if !local_volume::binding_completed(&pvc) && crate::kube::defaults::snapshot_source(&pvc).is_some() {
             return blocked_by_prerequisite(api, &pod, "snapshot restore requires a CSI provisioner");
         }
-        if super::csi::volume_mode(&pvc) == "Block" {
-            if let Some(pv) = pv.filter(|pv| local_volume::bound_to(pv, &pvc)) {
-                local_blocks.push(pv);
-                continue;
-            }
-            return blocked_by_prerequisite(api, &pod, "raw block volumes require a CSI driver");
-        }
         if pv.is_none() && let Some(reserved) = local_volume::reserved_volume(api, &pvc) {
             let name = util::name(&reserved);
             local_volume::bind(api, &pvc, reserved)?;
@@ -789,6 +782,17 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
             if pv.is_none() {
                 return blocked_by_prerequisite(api, &pod, &format!("persistentvolume {name:?} not found"));
             }
+        }
+        if super::csi::volume_mode(&pvc) == "Block" {
+            if pv.is_none() && class.as_ref().is_some_and(local_volume::delayed_class) {
+                delayed.push(pvc);
+                continue;
+            }
+            if let Some(pv) = pv.filter(|pv| local_volume::bound_to(pv, &pvc)) {
+                local_blocks.push(pv);
+                continue;
+            }
+            return blocked_by_prerequisite(api, &pod, "pod has an unbound block persistentvolumeclaim");
         }
         if let Some(pv) = pv {
             match local_volume::backing(&pv) {
@@ -3152,6 +3156,46 @@ mod tests {
             },
         })).unwrap();
         local_volume::reconcile_volume(api, name).unwrap();
+    }
+
+    #[test]
+    fn unnamed_local_block_binds_only_matching_disks_and_obeys_delayed_affinity() -> anyhow::Result<()> {
+        for delayed in [false, true] {
+            let api = new_api();
+            let mode = if delayed { "WaitForFirstConsumer" } else { "Immediate" };
+            api.create_object("storage.k8s.io", "storageclasses", None, json!({
+                "metadata":{"name":"disks"}, "provisioner":"kubernetes.io/no-provisioner", "volumeBindingMode":mode
+            }))?;
+            add_node(&api, node("a"));
+            let mut claim = pvc("data", "disks", "");
+            claim["spec"]["volumeMode"] = json!("Block");
+            api.create_object("", "persistentvolumeclaims", Some("default"), claim)?;
+            available_disk(&api, "files", "a", "disks", "pool");
+            let disk = api.create_object("", "persistentvolumes", None, json!({
+                "metadata":{"name":"raw"}, "spec":{"volumeMode":"Block", "storageClassName":"disks",
+                    "capacity":{"storage":"2Gi"}, "accessModes":["ReadWriteOnce"],
+                    "local":{"path":"/dev/loop1"}, "persistentVolumeReclaimPolicy":"Retain",
+                    "nodeAffinity":{"required":{"nodeSelectorTerms":[{"matchExpressions":[
+                        {"key":"kubernetes.io/hostname","operator":"In","values":["b"]}
+                    ]}]}}
+                }
+            }))?;
+            local_volume::reconcile_volume(&api, "raw")?;
+            local_volume::reconcile_claim(&api, "default", "data")?;
+            let current = || api.get_object("", "persistentvolumeclaims", "default", "data").unwrap();
+            assert_eq!(s(&current(), "/spec/volumeName"), if delayed { "" } else { "raw" });
+            add_pod(&api, "consumer", claim_pod("data"));
+            schedule(&api, "default", "consumer")?;
+            assert_eq!(node_of(&api, "consumer"), "");
+            add_node(&api, node("b"));
+            schedule(&api, "default", "consumer")?;
+            assert_eq!(node_of(&api, "consumer"), "b");
+            let pv = api.get_object("", "persistentvolumes", "", "raw").unwrap();
+            assert!(local_volume::bound_to(&pv, &current()));
+            assert_eq!(local_volume::recorded_volume_uid(&current()), util::uid(&disk));
+            assert!(!local_volume::mountable(&pv, &current()));
+        }
+        Ok(())
     }
 
     #[test]
