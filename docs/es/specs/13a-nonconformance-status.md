@@ -6216,6 +6216,79 @@ resultados originales. Los otros 38 eran incompatibles.
 | 32 casos con dispositivos vacíos en modo Filesystem, incluidos 2609–2615 | Ambas versiones [entregan un dispositivo de bucle](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/utils/local.go#L147-L157). El [agente](../../../src/kube/agent/volumes.rs) exige un directorio existente. Reabrir cuando se verifiquen identidad, propiedad exclusiva, detección de discos vacíos y recuperación al volver a montar. El formateo previo omitiría el primer montaje. |
 | 2585 | Exige [ampliar el sistema de archivos local](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/local_volume_resize.go#L89-L133) tras ampliar el dispositivo. Verificar la capacidad después de volver a montar. |
 
+### Revisión de dispositivos locales nativos · 2026-12-30
+
+`32621467` reabrió los 45 casos H01 originales, incluidos 34 P0. La
+[revisión](../../../compat/nonconformance_review.py) conserva 2.744 ID únicos.
+Los siete fallos de 2609–2615 y los 38 resultados incompatibles anteriores
+siguen como evidencia histórica. No se volvió a acreditar ningún éxito.
+**Batería oficial v1.37.3 con 45 previstos, 0 intentados, 0 éxitos,
+0 fallos, 0 omisiones y 45 sin ejecutar.** El entorno Fedora vinculado era
+visible, pero SSH denegó el acceso y la ejecución remota delegada requería
+autorización. No hubo compilación en Fedora, asignación de KVM, semilla
+oficial, JUnit, código de salida del ejecutor ni comprobación en vivo.
+
+| Grupo sin ejecutar | ID |
+| --- | --- |
+| Block · 12 | 2013–2015, 2020, 2022, 2025–2027, 2595–2596, 2600–2601 |
+| Filesystem vacío · 32 | 2028–2049, 2054, 2059, 2061, 2609–2615 |
+| Ampliación · 1 | 2585 |
+
+**Solo controles complementarios.** La compilación cruzada del Mac se ejecutó
+en Ubuntu arm64 bajo QEMU HVF con 1 vCPU, 512 MiB, imágenes separadas de 8 GiB
+para sistema y datos y un disco adicional de 1 GiB para pruebas. Un script
+de preparación sobrescribió por accidente la primera imagen desechable del
+sistema y se descartó. Todos los controles en vivo registrados usaron otro
+invitado, núcleo 6.8.0-155, crun 1.14.1, sin CSI, espacio de nombres
+`pv-o7umgtxl`, API privada y dos dispositivos de bucle de 20 MiB separados.
+El hash del ejecutable final en uso coincidió antes y después del reinicio.
+
+| SHA-256 | |
+| --- | --- |
+| Ubuntu Noble arm64 | `988fa609ca9078ab9374d7574adb0c86ff108340a1afd24e1131018dcf9fb6c5` |
+| BusyBox 1.37.0 | `049bef498eca568213ceea298e0548f7c0fdf95aa5fd4e5e69688b8fc4b723a4` |
+| litek8s · `0a221e5b` | `9ae3f83a1a89ce4ab4e4019eb3e421dd76d655f99eaf1a9c3f76ce64e7da3a66` |
+| litek8s-shim | `a27ebb2b12cde9866ff7a82c0cd5b084833e7a9308ba3d9a0f36acb8429f3120` |
+| Linux · local-media | `3f6b38c3f5796b3e2b2b0578813914d3a9e5f7a9fb0fc47d389878ca158b7cef` |
+
+- `29e1a314` y `7f153a46` cubren la vinculación inmediata y diferida de
+  Block. `2e71e35c` y `a96ca6d1` incorporan [dispositivos asignados](../local-volumes.md#dispositivos-locales-dedicados-en-linux).
+  Los datos en bloque persistieron, dos lectores rechazaron escrituras,
+  el modo incorrecto produjo FailedMount y el dispositivo sin usar estuvo
+  ausente. El bucle vacío pasó a ext4. El directorio y el disco preformateado
+  tuvieron controles separados.
+- `817e79cd` corrigió la pérdida de opciones de montaje y el acceso de un
+  lector junto a un escritor con subPath activo. Dos consumidores sin
+  privilegios compartieron el grupo 1234. Otro Pod posterior verificó el
+  grupo 2345. Al reiniciar el proceso integrado final se conservaron las
+  identidades de los tres Pods y contenedores y los datos del bloque, ext4
+  y directorio. Falta verificar la eliminación con el nodo detenido.
+- `888a3288` y `eed14d90` ampliaron el mismo disco (secuencia 24) de 20 a 30
+  y 40 MiB. Se conservó el UUID de ext4. Los bloques de 4 KiB pasaron de
+  5.120 a 7.680 y 10.240. Los archivos persistieron tras volver a montar.
+  El Pod final indicó 35.560 KiB. [2585](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/local_volume_resize.go#L55)
+  usa un [directorio ya montado](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/utils/local.go#L176-L189).
+  Sigue pendiente hasta poder autorizar ese montaje por separado y conciliar
+  su tamaño físico con la capacidad solicitada.
+- En el Mac pasaron 2.063 pruebas predeterminadas con cinco exclusiones
+  existentes tras limitar la activación del redimensionamiento y corregir
+  una regresión en los reintentos del entorno aislado. Pasaron las 102
+  pruebas de Python y 16 de Linux, incluidas la contención del bloqueo,
+  el rechazo de particiones, la cancelación y la conservación de datos.
+  Usa `bench/fixture-tests.sh local-media` con `LITEK8S_MEDIA_SCRATCH`
+  en un montaje dedicado de un invitado desechable. Se verificó la ausencia
+  de montajes de Pods, dispositivos de bucle asociados y objetos de prueba.
+  Se retiraron los invitados y discos. Los registros privados y los resultados
+  por ID están en `target/spec13a/local-pv.O7umGTxl/`.
+
+**Próxima ejecución.** Verifica los cambios del Mac y el binario en invitados
+KVM aislados en Fedora. Asocia cada bucle de la batería oficial al UID exacto
+del PV solo tras comprobar el archivo de respaldo. Usa las selecciones
+separadas de `f3ba91a9`, primero 2027, 2025–2026, después 2615 y 2609.
+Exige nombres JUnit exactos, aserciones, éxito del ejecutor y del comprobador
+y limpieza completa antes de acreditar resultados. Separa las pruebas
+disruptivas por SSH y los controles ya acreditados.
+
 ### Recursos del Pod en la API de redimensionamiento
 
 La [matriz de recursos del Pod](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/common/node/pod_level_resources_resize.go)
@@ -7385,7 +7458,7 @@ Solo 2343 y 2406 suman éxitos nuevos en este seguimiento.
 
 ### Punto de control
 
-**1.650 candidatos de litek8s, 3 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos sin clasificar.**
+**1.650 candidatos de litek8s, 48 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos sin clasificar.**
 De los 902 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
 casos iniciales, 683 tienen éxitos nuevos y 1.094 una decisión de alcance.

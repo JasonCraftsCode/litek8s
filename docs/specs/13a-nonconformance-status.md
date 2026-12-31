@@ -5817,6 +5817,72 @@ retain their original outcomes. The other 38 were incompatible.
 | 32 blank filesystem cases, including 2609–2615 | Both pins [supply a loop device](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/utils/local.go#L147-L157). The [worker](../../src/kube/agent/volumes.rs) requires an existing directory for local filesystems. Reopen with verified device identity, exclusive ownership, blank-media detection and remount recovery. Preformatting would bypass the first mount. |
 | 2585 | Requires [local filesystem growth](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/local_volume_resize.go#L89-L133) on an enlarged device. Require a capacity check after remount before accepting support. |
 
+### Native local media review · 2026-12-30
+
+`32621467` reopened the original 45 H01 cases including 34 P0. The
+[review](../../compat/nonconformance_review.py) still has 2,744 unique IDs.
+The seven failures at 2609–2615 and 38 incompatible outcomes above remain
+historical evidence. No prior pass was recredited. **Upstream v1.37.3
+planned 45, attempted 0, passed 0, failed 0, skipped 0, unrun 45.**
+The linked Fedora environment was visible but SSH denied access and remote
+execution through a delegate was unavailable without approval. No Fedora build,
+KVM allocation, upstream seed, JUnit, driver exit status or live checker result.
+
+| Unrun group | IDs |
+| --- | --- |
+| Raw Block · 12 | 2013–2015, 2020, 2022, 2025–2027, 2595–2596, 2600–2601 |
+| Blank Filesystem · 32 | 2028–2049, 2054, 2059, 2061, 2609–2615 |
+| Growth · 1 | 2585 |
+
+**Supplemental controls only.** The Mac cross-build ran on Ubuntu arm64
+under QEMU HVF with 1 vCPU, 512 MiB, separate 8 GiB system and data images,
+and an extra 1 GiB scratch disk. The first disposable OS overlay was
+accidentally overwritten by a setup script and discarded. All reported
+live controls used a fresh guest, kernel 6.8.0-155, crun 1.14.1, no CSI,
+namespace `pv-o7umgtxl`, a private API and two separate 20 MiB scratch loops.
+The final running executable matched the staged hash before and after restart.
+
+| SHA-256 | |
+| --- | --- |
+| Ubuntu Noble arm64 | `988fa609ca9078ab9374d7574adb0c86ff108340a1afd24e1131018dcf9fb6c5` |
+| BusyBox 1.37.0 | `049bef498eca568213ceea298e0548f7c0fdf95aa5fd4e5e69688b8fc4b723a4` |
+| litek8s · `0a221e5b` | `9ae3f83a1a89ce4ab4e4019eb3e421dd76d655f99eaf1a9c3f76ce64e7da3a66` |
+| litek8s-shim | `a27ebb2b12cde9866ff7a82c0cd5b084833e7a9308ba3d9a0f36acb8429f3120` |
+| Linux · local-media | `3f6b38c3f5796b3e2b2b0578813914d3a9e5f7a9fb0fc47d389878ca158b7cef` |
+
+- `29e1a314` and `7f153a46` cover immediate and delayed Block binding.
+  `2e71e35c` and `a96ca6d1` add [assigned media](../local-volumes.md#dedicated-local-devices-on-linux).
+  Raw I/O persisted, two read-only consumers denied writes, mismatched use
+  produced FailedMount and an unused device was absent. The blank loop
+  became ext4. Directory and preformatted controls ran separately.
+- `817e79cd` fixed lost mount flags and a reader joining a writer with
+  an active subPath. Two non-root consumers shared group 1234. A later Pod
+  verified group 2345. On the final build a bundled process restart
+  preserved all three Pod and container identities and data on raw, ext4
+  and directory volumes. Deletion during worker downtime is still unverified.
+- `888a3288` and `eed14d90` grew the same disk (sequence 24) from 20 to 30
+  to 40 MiB. The ext4 UUID stayed fixed, 4 KiB block counts rose from
+  5,120 to 7,680 to 10,240 and remount preserved the files. The final Pod
+  reported 35,560 KiB. [2585](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/local_volume_resize.go#L55)
+  uses an [already-mounted directory](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/utils/local.go#L176-L189).
+  It remains on hold until that mount can be independently authorized
+  and its physical size reconciled with the requested capacity.
+- The default Mac suite passed 2,063 tests with five existing ignores,
+  after limiting resize wakeups fixed a sandbox retry regression. All 102
+  Python and 16 selected Linux checks passed, including lock contention,
+  partition refusal, cancellation and data preservation. Use
+  `bench/fixture-tests.sh local-media` with `LITEK8S_MEDIA_SCRATCH` set to
+  a dedicated disposable guest mount. Cleanup confirmed no Pod mounts,
+  loop associations or remaining test objects. Removed the guests and disks.
+  Private logs and per-ID outcomes are under `target/spec13a/local-pv.O7umGTxl/`.
+
+**Next run.** Verify the Mac source diff and binary on isolated Fedora KVM
+guests. Associate each upstream loop with its exact PV UID only after checking
+its scratch backing. Use the separate selections in `f3ba91a9`, starting
+with 2027, 2025–2026, then 2615 and 2609. Require exact JUnit names,
+assertions, driver and checker success, and clean teardown before credit.
+Keep disruptive SSH runs and previously credited controls separate.
+
 ### Pod budgets on the resize endpoint
 
 The [Pod budget matrix](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/common/node/pod_level_resources_resize.go)
@@ -6899,7 +6965,7 @@ incomplete run. Only 2343 and 2406 add credit in this follow-up.
 
 ### Checkpoint
 
-**1,650 litek8s candidates, 3 active reviews, 0 exclusions awaiting confirmation and 0 unclassified cases.**
+**1,650 litek8s candidates, 48 active reviews, 0 exclusions awaiting confirmation and 0 unclassified cases.**
 Of 902 campaign passes, 113 overlap the 861 credited
 [historical passes](../../compat/NONCONFORMANCE.md). Of the original
 1,777 cases, 683 have new passes and 1,094 have scope decisions.
