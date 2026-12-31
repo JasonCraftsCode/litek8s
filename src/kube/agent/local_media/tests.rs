@@ -109,16 +109,21 @@ fn raw_lifecycle() -> Result<()> {
     let mut disk = Loop::new()?;
     let pod = disk.root.path().join("pods/one");
     let path = disk.assignment.path.clone();
-    let open = || Raw::open(&pod, "pv", &path);
+    let open = || Raw::open(&pod, "pv", &path, block::reserve(&pod)?);
     assert!(open().is_err());
     disk.assignment.diskseq += 1;
     disk.register()?;
     assert!(open().is_err());
     disk.assignment.diskseq -= 1;
     disk.register()?;
-    assert!(Raw::open(&pod, "other", &path).is_err());
+    assert!(Raw::open(&pod, "other", &path, block::reserve(&pod)?).is_err());
     let one = open()?;
-    let two = Raw::open(&disk.root.path().join("pods/two"), "pv", &path)?;
+    let two = Raw::open(
+        &disk.pod("two"),
+        "pv",
+        &path,
+        block::reserve(&disk.pod("two"))?,
+    )?;
     assert!(Arc::ptr_eq(&one.file, &two.file));
     let probe = || {
         OpenOptions::new()
@@ -135,14 +140,25 @@ fn raw_lifecycle() -> Result<()> {
         .open(&path)?
         .write_all_at(b"native", 4096)?;
     drop(one);
+    assert!(super::super::remove_pod_dir(&pod, false, false).is_err());
+    block::verify(&pod, &disk.assignment)?;
+    super::super::remove_pod_dir(&pod, false, true)?;
+    block::verify(&disk.pod("two"), &disk.assignment)?;
     assert!(probe().is_err());
     let mut check = [0; 6];
     two.file.read_exact_at(&mut check, 4096)?;
     assert_eq!(&check, b"native");
     drop(two);
     drop(probe()?);
+    disk.assignment.mode = "Filesystem".into();
+    disk.register()?;
+    assert!(assigned(&pod, "pv", &path, "Filesystem").is_err());
+    disk.assignment.mode = "Block".into();
+    disk.register()?;
+    block::unpublish(&disk.pod("two"))?;
     open()?.file.read_exact_at(&mut check, 4096)?;
     assert_eq!(&check, b"native");
+    block::unpublish(&pod)?;
     Ok(())
 }
 

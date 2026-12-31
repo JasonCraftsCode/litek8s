@@ -15,6 +15,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::registered;
+pub(super) mod block;
 pub(super) mod filesystem;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -151,6 +152,7 @@ fn assigned(pod: &Path, uid: &str, path: &Path, mode: &str) -> Result<(File, Ass
     );
     let file = File::open(format!("/proc/self/fd/{}", node.as_raw_fd()))?;
     assignment.verify(&file)?;
+    block::check(pod, &assignment)?;
     Ok((lock, assignment, file))
 }
 
@@ -161,7 +163,7 @@ pub(crate) struct Raw {
 }
 
 impl Raw {
-    pub(super) fn open(pod: &Path, uid: &str, path: &Path) -> Result<Self> {
+    pub(super) fn open(pod: &Path, uid: &str, path: &Path, _reservation: File) -> Result<Self> {
         let (_lock, assignment, file) = assigned(pod, uid, path, "Block")?;
         // Share the exclusive kernel claim across consumers of this exact
         // PV. A weak entry never keeps a device open past the last consumer.
@@ -183,7 +185,9 @@ impl Raw {
             *slot = Arc::downgrade(&pinned);
             pinned
         };
+        drop(claims);
         assignment.verify(&pinned)?;
+        block::publish(pod, &assignment)?;
         Ok(Self {
             assignment,
             file: pinned,
@@ -197,6 +201,7 @@ impl Raw {
     pub(super) fn verify(&self, pod: &Path, uid: &str, path: &Path) -> Result<()> {
         let (_lock, now, _) = assigned(pod, uid, path, "Block")?;
         ensure!(now == self.assignment, "local block assignment changed");
+        block::verify(pod, &now)?;
         self.assignment.verify(&self.file)
     }
 }

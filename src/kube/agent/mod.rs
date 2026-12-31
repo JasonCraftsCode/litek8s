@@ -698,6 +698,11 @@ fn remove_pod_dir(path: &Path, check_mounts: bool, removal_confirmed: bool) -> a
         nfs::unpublish(path)?;
     }
     #[cfg(target_os = "linux")]
+    if path.join("volumeDevices").try_exists()? {
+        anyhow::ensure!(removal_confirmed, "local block device still in use");
+        local_media::block::unpublish(path)?;
+    }
+    #[cfg(target_os = "linux")]
     if path.join("media-volumes").try_exists()? {
         anyhow::ensure!(removal_confirmed, "local filesystem still in use");
         local_media::filesystem::unpublish(path)?;

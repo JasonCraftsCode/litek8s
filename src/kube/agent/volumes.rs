@@ -922,7 +922,8 @@ impl<R: PodRuntime> Agent<R> {
                 let path = local_block_source(&pv_obj, &pvc, &self.current_volume_node().await?)?.to_owned();
                 let dir = self.config().root_dir.join("pods").join(uid);
                 let pv_uid = binding.pv_uid.clone();
-                let raw = tokio::task::spawn_blocking(move || super::local_media::Raw::open(&dir, &pv_uid, &path))
+                let reservation = super::local_media::block::reserve(&dir).map_err(|e| format!("{e:#}"))?;
+                let raw = tokio::task::spawn_blocking(move || super::local_media::Raw::open(&dir, &pv_uid, &path, reservation))
                     .await.map_err(|e| e.to_string())?.map_err(|e| format!("{e:#}"))?;
                 return Ok(Prepared::LocalBlock { raw, claim: binding });
             }
