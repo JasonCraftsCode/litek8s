@@ -143,6 +143,36 @@ a disposable loop could look like this.
   the new identity before recreating consumers. Remove the record only
   after teardown. Deleting it cannot revoke a running container.
 
+#### Inspecting publications after a worker restart
+
+Keep the node directory private and persistent. A Pod can disappear from
+the API while its containers still hold devices. Before reassigning a disk,
+check the runtime, the worker's mount table and the following paths under
+`<node-dir>`. Use the original Pod UID even if a new Pod has the same name.
+
+- For Block, `pods/<pod-uid>/volumeDevices/kubernetes.io~local-volume/<pv-uid>`
+  links to the registered device. Inspect the link with `readlink`. The
+  worker uses an exclusive descriptor for crun. A link alone cannot prove
+  that a device number still refers to the same disk.
+- The matching record in
+  `plugins/kubernetes.io/local-volume/volumeDevices/<major>:<minor>/<pod-uid>`
+  preserves the assignment across process restarts. A conflicting assignment
+  blocks publication, including a change to Filesystem mode. Leave these
+  records in place until the worker has removed the old containers and
+  reconciled their mappings.
+- For registered ext4 devices, inspect the mount at
+  `pods/<pod-uid>/media-volumes/<volume>/mount` and any binds at
+  `pods/<pod-uid>/volume-subpaths/local~<volume>/<container>/<index>`.
+  Each container start resolves the requested subPath beneath the verified
+  mount and replaces a detached bind. The selected object must stay on that
+  filesystem. A missing path on a read-only publication fails startup.
+
+After deletion, verify that the old Pod's links, records and mounts are
+gone. Other consumers can still have their own publications. If cleanup
+stalls, check for busy or unexpected mounts and mismatched identities.
+Never recursively delete a mounted Pod directory or use an old device link
+to authorize a new assignment.
+
 #### Online ext4 growth
 
 Use an expandable `kubernetes.io/no-provisioner` class and a writable

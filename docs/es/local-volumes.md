@@ -129,6 +129,39 @@ ext4 **existente** en un dispositivo de bucle desechable.
   registra la nueva identidad antes de recrear los consumidores. Retira el
   registro después del desmontaje. Borrarlo no revoca un contenedor activo.
 
+#### Inspeccionar las publicaciones tras reiniciar el agente
+
+Mantén el directorio del nodo privado y persistente. Un Pod puede desaparecer
+de la API mientras sus contenedores siguen usando dispositivos. Antes de
+reasignar un disco, comprueba el entorno de ejecución, la tabla de montajes
+del agente y las siguientes rutas de `<node-dir>`. Usa el UID del Pod original
+aunque otro Pod tenga el mismo nombre.
+
+- Para Block, `pods/<pod-uid>/volumeDevices/kubernetes.io~local-volume/<pv-uid>`
+  apunta al dispositivo registrado. Inspecciona el enlace con `readlink`.
+  El agente usa un descriptor exclusivo para crun. El enlace por sí solo no
+  demuestra que el número de dispositivo siga identificando el mismo disco.
+- El registro correspondiente en
+  `plugins/kubernetes.io/local-volume/volumeDevices/<major>:<minor>/<pod-uid>`
+  conserva la asignación tras reiniciar el proceso. Una asignación incompatible
+  bloquea la publicación, incluso al cambiar al modo Filesystem. Conserva
+  estos registros hasta que el agente retire los contenedores anteriores y
+  reconcilie sus asignaciones.
+- Para dispositivos ext4 registrados, inspecciona el montaje en
+  `pods/<pod-uid>/media-volumes/<volume>/mount` y los montajes de enlace en
+  `pods/<pod-uid>/volume-subpaths/local~<volume>/<container>/<index>`.
+  En cada inicio del contenedor, el agente resuelve el subPath solicitado
+  dentro del montaje verificado y repone el enlace desmontado. El objeto
+  elegido debe permanecer en ese sistema de archivos. Si falta una ruta
+  en una publicación de solo lectura, el inicio falla.
+
+Tras la eliminación, comprueba que hayan desaparecido los enlaces, registros
+y montajes del Pod anterior. Otros consumidores pueden conservar sus propias
+publicaciones. Si la limpieza se detiene, busca montajes ocupados o
+inesperados e identidades que no coinciden. Nunca borres recursivamente
+un directorio de Pod montado ni uses un enlace antiguo para autorizar
+otra asignación.
+
 #### Ampliación de ext4 en línea
 
 Usa una clase ampliable `kubernetes.io/no-provisioner` y una solicitud con
