@@ -39,6 +39,18 @@ fn device_number(rdev: u64) -> String {
     format!("{}:{}", libc::major(rdev), libc::minor(rdev))
 }
 
+// Preserve the older PV-UID registry on enforcing workers. A device
+// record selects this backend but only assigned() can authorize it.
+pub(super) fn has_record(node: &Path, path: &str) -> Result<bool> {
+    let meta = fs::symlink_metadata(path)?;
+    let name = format!("{}.json", device_number(meta.rdev()));
+    match node.join("local-media").join(name).symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
 fn diskseq(file: &File) -> Result<u64> {
     let mut seq = 0_u64;
     // SAFETY: BLKGETDISKSEQ writes one u64 to the supplied buffer.

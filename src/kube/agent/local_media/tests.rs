@@ -163,7 +163,21 @@ impl Loop {
     }
 
     fn mount(&self, pod: &str, read_only: bool) -> Result<filesystem::Publication> {
+        self.mount_level(pod, read_only, "s0:c0,c1")
+    }
+
+    fn mount_level(
+        &self,
+        pod: &str,
+        read_only: bool,
+        level: &str,
+    ) -> Result<filesystem::Publication> {
         let (_stop, cancel) = tokio::sync::watch::channel(false);
+        let dir = self.pod(pod);
+        fs::create_dir_all(&dir)?;
+        let spec = serde_json::json!({"spec":{"securityContext":{"seLinuxOptions":{"level":level}},
+            "containers":[{"volumeMounts":[{"name":"data"}]}]}});
+        let context = super::super::selinux::volume_label(&spec, &dir, "data", false)?;
         filesystem::publish(
             &self.pod(pod),
             "data",
@@ -174,6 +188,7 @@ impl Loop {
                 gid: 123,
                 only_on_mismatch: false,
             }),
+            context,
             cancel,
         )
     }
@@ -186,6 +201,13 @@ async fn filesystem_lifecycle() -> Result<()> {
         let one = disk.mount("one", false)?;
         fs::write(one.target.join("data"), b"local")?;
         assert_eq!(one.target.metadata()?.gid(), 123);
+        if super::super::selinux::enabled() {
+            let error = disk.mount_level("conflict", false, "s0:c2,c3").unwrap_err();
+            assert!(
+                error.to_string().contains("incompatible local consumer"),
+                "{error:#}"
+            );
+        }
         let two = disk.mount("two", false)?;
         assert_eq!(fs::read(two.target.join("data"))?, b"local");
         let reader = disk.mount("reader", true)?;
@@ -227,7 +249,17 @@ async fn filesystem_refusals() -> Result<()> {
         let path = &disk.assignment.path;
         let (_stop, cancel) = tokio::sync::watch::channel(true);
         assert!(
-            filesystem::publish(&disk.pod("one"), "data", "pv", path, false, None, cancel).is_err()
+            filesystem::publish(
+                &disk.pod("one"),
+                "data",
+                "pv",
+                path,
+                false,
+                None,
+                None,
+                cancel
+            )
+            .is_err()
         );
         let (preparing, _, _) = assigned(&disk.pod("one"), "pv", path, "Filesystem")?;
         assert!(disk.mount("two", false).is_err());
@@ -260,7 +292,10 @@ async fn filesystem_refusals() -> Result<()> {
         file.write_all_at(&mbr, 0)?;
         file.sync_all()?;
         let error = disk.mount("one", false).unwrap_err();
-        assert!(error.to_string().contains("foreign or ambiguous"), "{error:#}");
+        assert!(
+            error.to_string().contains("foreign or ambiguous"),
+            "{error:#}"
+        );
         data[..512].copy_from_slice(&mbr);
         let mut after = vec![0; data.len()];
         file.read_exact_at(&mut after, 0)?;

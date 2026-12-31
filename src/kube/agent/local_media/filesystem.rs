@@ -3,7 +3,7 @@
 use std::{ffi::CString, os::unix::fs::FileExt, time::Duration};
 
 use super::super::{
-    local_device, mount_slot, runtime::FilesystemGroup, volume_group, volumes::checked_dir,
+    local_device, mount_slot, runtime::FilesystemGroup, selinux, volume_group, volumes::checked_dir,
 };
 use super::*;
 use tokio::sync::watch;
@@ -156,11 +156,18 @@ struct Intent {
     disk: Assignment,
     read_only: bool,
     gid: Option<u32>,
+    #[serde(default)]
+    context: Option<String>,
 }
 
 impl Intent {
     fn root(&self, target: &Path) -> Result<(File, u64)> {
-        let (root, id) = mount_slot::open_publish_root(target)?;
+        // Label readback and resize need a readable descriptor, not O_PATH.
+        let root = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+            .open(target)?;
+        let id = mount_slot::publish_mount_id(&root, target)?;
         let meta = root.metadata()?;
         ensure!(
             meta.ino() == 2 && device_number(meta.dev()) == self.disk.device,
@@ -179,6 +186,9 @@ impl Intent {
                 && (flags & libc::ST_RDONLY != 0) == self.read_only,
             "local mount flags changed"
         );
+        if let Some(context) = &self.context {
+            selinux::verify_mount_context(&root, id, context)?;
+        }
         Ok((root, id))
     }
 
@@ -221,7 +231,9 @@ impl Intent {
             );
             let old = read_intent(target)?;
             ensure!(
-                old.disk == self.disk && (self.gid.is_none() || old.gid == self.gid),
+                old.disk == self.disk
+                    && old.context == self.context
+                    && (self.gid.is_none() || old.gid == self.gid),
                 "incompatible local consumer"
             );
             let (root, _) = old.root(target)?;
@@ -239,6 +251,12 @@ impl Intent {
         let to = CString::new(target.as_os_str().as_encoded_bytes())?;
         let flags =
             libc::MS_NODEV | libc::MS_NOSUID | if self.read_only { libc::MS_RDONLY } else { 0 };
+        // The SELinux policy has canonicalized this label. MCS levels can contain commas.
+        let options = self
+            .context
+            .as_ref()
+            .map(|label| CString::new(format!("context=\"{label}\"")))
+            .transpose()?;
         // SAFETY: pinned device and C strings remain live through mount.
         if unsafe {
             libc::mount(
@@ -246,7 +264,9 @@ impl Intent {
                 to.as_ptr(),
                 c"ext4".as_ptr(),
                 flags,
-                std::ptr::null(),
+                options
+                    .as_ref()
+                    .map_or(std::ptr::null(), |o| o.as_ptr().cast()),
             )
         } != 0
         {
@@ -303,9 +323,14 @@ pub(in crate::kube::agent) fn publish(
     path: &Path,
     read_only: bool,
     group: Option<FilesystemGroup>,
+    context: Option<String>,
     cancel: watch::Receiver<bool>,
 ) -> Result<Publication> {
     active(&cancel)?;
+    ensure!(
+        context.is_some() == selinux::enabled(),
+        "local filesystem needs a matching SELinux mount policy"
+    );
     ensure!(registered::component(name), "invalid volume name");
     let base = pod.join(SLOTS);
     checked_dir(pod, &base)?;
@@ -316,6 +341,7 @@ pub(in crate::kube::agent) fn publish(
         disk,
         read_only,
         gid: group.map(|g| g.gid),
+        context,
     };
     let target = registered::record(pod, SLOTS, name, &intent)?;
     let dir = target.parent().unwrap();

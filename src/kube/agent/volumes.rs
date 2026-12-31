@@ -934,8 +934,10 @@ impl<R: PodRuntime> Agent<R> {
         let backing = local_mount_source(&pv_obj, &pvc, &volume_node)?;
         #[cfg(target_os = "linux")]
         if let Backing::Path { path, .. } = &backing
-            && pv_obj["spec"]["local"].is_object() && !super::selinux::enabled()
+            && pv_obj["spec"]["local"].is_object()
             && std::fs::symlink_metadata(path).is_ok_and(|m| std::os::unix::fs::FileTypeExt::is_block_device(&m.file_type()))
+            && (!super::selinux::enabled() || super::local_media::has_record(&self.config().root_dir, path)
+                .map_err(|e| e.to_string())?)
         {
             if self.runtime().scheme() != "crun" || local_volume::recorded_volume_uid(&pvc) != binding.pv_uid
                 || !super::registered::component(uid) || util::is_deleting(&pv_obj) || util::is_deleting(&pvc) {
@@ -949,8 +951,16 @@ impl<R: PodRuntime> Agent<R> {
             let path = PathBuf::from(path);
             let group = filesystem_group(pod, read_only)?;
             let pv_uid = binding.pv_uid.clone();
+            let context = if super::selinux::enabled() {
+                if pod["spec"]["securityContext"]["seLinuxChangePolicy"] == "Recursive" {
+                    return Err("registered devices require SELinux mount labeling".into());
+                }
+                super::selinux::volume_label(pod, &dir, &name, false).map_err(|e| e.to_string())?
+            } else {
+                None
+            };
             let publication = tokio::task::spawn_blocking(move ||
-                super::local_media::filesystem::publish(&dir, &name, &pv_uid, &path, read_only, group, cancel))
+                super::local_media::filesystem::publish(&dir, &name, &pv_uid, &path, read_only, group, context, cancel))
                 .await.map_err(|e| e.to_string())?.map_err(|e| format!("{e:#}"))?;
             self.track_claim(uid, crate::obs::node::ClaimRef { namespace: ns.to_string(), claim: claim.to_string(),
                 path: publication.target.clone(), capacity: capacity.map(|c| c as u64), usage: None, block: false });
