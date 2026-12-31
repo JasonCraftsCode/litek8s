@@ -146,10 +146,10 @@ class RegressionReview(unittest.TestCase):
                  if r["area"] == "Local volumes"}
         cases = review.read("local-media")
         self.assertEqual(len(cases), 45)
-        self.assertEqual({int(c["id"]) for c in cases if c["outcome"] == "failed"},
-                         {2013, 2014, 2033, 2044, 2045})
+        self.assertEqual({int(c["id"]) for c in cases if c["outcome"] == "failed"}, {2033})
         self.assertEqual({int(c["id"]) for c in cases if c["outcome"] == "unrun"}, {2585})
-        self.assertEqual(sum(c["outcome"] == "passed" for c in cases), 39)
+        self.assertEqual(sum(c["outcome"] == "passed" for c in cases), 43)
+        self.assertEqual(sum(c["outcome"] == "passed" and c["priority"] == "P0" for c in cases), 34)
         self.assertEqual({int(c["id"]) for c in cases}, set(local))
         catalog = review.read("catalog")
         attempts = review.read("local-media-attempts")
@@ -184,6 +184,32 @@ class RegressionReview(unittest.TestCase):
                 self.assertEqual(local[i]["pass_config"], c["fixture"])
         self.assertEqual([a["outcome"] for a in attempts if a["id"] == "2027"][:2],
                          ["failed", "passed"])
+
+        replay = [a for a in attempts if a["revision"] == "479279bc"]
+        self.assertEqual(len(replay), 56)
+        self.assertEqual(len({a["junit_sha256"] for a in replay}), 15)
+        new = {2013, 2014, 2044, 2045}
+        self.assertEqual({int(a["id"]) for a in replay if a["outcome"] == "passed"}, new)
+        self.assertEqual({int(a["id"]) for a in replay if a["outcome"] == "repeat"},
+                         set(local) - new - {2033, 2585})
+        self.assertEqual({int(a["id"]) for a in replay if a["outcome"] == "failed"}, {2033})
+        # The wrapper exited 127 after three green JUnit reports. Only the
+        # clean reruns count, and those cases already had earlier passes.
+        rejected = [a for a in replay if a["outcome"] == "unverified"]
+        self.assertEqual({int(a["id"]) for a in rejected},
+                         {2015, *range(2029, 2033), *range(2609, 2616)})
+        self.assertTrue(all((a["driver"], a["checker"]) == ("127", "0") for a in rejected))
+
+    def test_local_media_replay_plan_covers_only_credited_cases(self):
+        specs = Path(__file__).resolve().parents[1] / "docs" / "specs"
+        with (specs / "13a-local-media-plan-v1.37.3.csv").open(newline="") as source:
+            plan = list(csv.DictReader(source))
+        with (specs / "13a-local-media-fixtures-v1.37.3.csv").open(newline="") as source:
+            fixtures = list(csv.DictReader(source))
+        self.assertEqual({r["config"] for r in fixtures}, {r["config"] for r in plan})
+        credited = [r for r in review.review() if r["pass_config"] in {f["config"] for f in fixtures}]
+        self.assertEqual(len(credited), 43)
+        self.assertEqual(review.filter_plan(plan, credited, "candidate"), plan)
 
     def test_native_nfs_replays_preserve_scope_and_distinct_attempts(self):
         rows = review.review()
