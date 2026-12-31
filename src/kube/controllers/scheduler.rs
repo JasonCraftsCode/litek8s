@@ -3180,6 +3180,14 @@ mod tests {
                     ]}]}}
                 }
             }))?;
+            let mut invalid = disk["spec"].clone();
+            invalid["local"]["path"] = json!("/srv/directory");
+            api.create_object("", "persistentvolumes", None, json!({
+                "metadata":{"name":"directory"}, "spec":invalid,
+            }))?;
+            local_volume::reconcile_volume(&api, "directory")?;
+            let directory = api.get_object("", "persistentvolumes", "", "directory").unwrap();
+            assert!(!local_volume::available_static_volume(&directory));
             local_volume::reconcile_volume(&api, "raw")?;
             local_volume::reconcile_claim(&api, "default", "data")?;
             let current = || api.get_object("", "persistentvolumeclaims", "default", "data").unwrap();

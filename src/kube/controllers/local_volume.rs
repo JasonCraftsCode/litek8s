@@ -276,6 +276,7 @@ fn static_block(pv: &Value) -> bool {
 // Only native local devices participate in automatic Block selection.
 fn local_block(pv: &Value) -> bool {
     static_local(pv) && static_block(pv)
+        && Path::new(s(pv, "/spec/local/path")).parent() == Some(Path::new("/dev"))
 }
 
 fn prebound_block(pv: &Value, claim: &Value) -> bool {
