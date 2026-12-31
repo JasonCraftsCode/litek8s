@@ -94,6 +94,17 @@ impl Endpoint {
         admin(&args)
     }
 
+    fn logout(&self, id: &Identity) -> Result<()> {
+        if self.current(Path::new("/sys"))?.as_ref() == Some(id) {
+            admin(&["-m", "session", "-r", &id.sid.to_string(), "--logout"])?;
+            ensure!(
+                self.current(Path::new("/sys"))?.as_ref() != Some(id),
+                "iSCSI logout incomplete"
+            );
+        }
+        Ok(())
+    }
+
     fn login(&self) -> Result<Identity> {
         let config = self
             .node(&["-o", "show"])
@@ -208,7 +219,7 @@ impl Locked {
         let ep = &locked.endpoint;
         save(&pod.join(MARKERS), &ep.key(), ep)?;
         let current = ep.current(Path::new("/sys"))?;
-        let id = locked.attach(current, |ep| ep.login())?;
+        let id = locked.attach(current, Endpoint::login, Endpoint::logout)?;
         Ok((locked, id))
     }
 
@@ -216,7 +227,9 @@ impl Locked {
         &mut self,
         current: Option<Identity>,
         login: impl FnOnce(&Endpoint) -> Result<Identity>,
+        rollback: impl FnOnce(&Endpoint, &Identity) -> Result<()>,
     ) -> Result<Identity> {
+        let fresh = self.state.is_none();
         let state = match (&mut self.state, current) {
             (Some(state), Some(id)) if state.identity == id => state,
             (None, None) => self.state.insert(Session {
@@ -227,8 +240,18 @@ impl Locked {
             (Some(_), None) => bail!("owned iSCSI session lost, detach stale consumers first"),
             _ => bail!("refusing to adopt an unrelated iSCSI session"),
         };
-        if state.users.insert(self.uid.clone()) {
-            save(&self.dir, "state.json", state)?;
+        if state.users.insert(self.uid.clone())
+            && let Err(err) = save(&self.dir, "state.json", state)
+        {
+            // The Pod cannot publish until this reference is durable. A
+            // failed first write must not strand a newly opened session.
+            // A shared session still belongs to its previous consumers.
+            if fresh {
+                rollback(&self.endpoint, &state.identity).with_context(|| {
+                    format!("iSCSI journal failed ({err:#}) and login rollback failed")
+                })?;
+            }
+            return Err(err.context("persist iSCSI session"));
         }
         Ok(state.identity.clone())
     }
@@ -264,16 +287,7 @@ pub(super) fn unpublish(pod: &Path) -> Result<()> {
             entry.file_name() == ep.key().as_str(),
             "invalid iSCSI session key"
         );
-        Locked::open(pod, ep)?.release(|ep, id| {
-            if ep.current(Path::new("/sys"))?.as_ref() == Some(id) {
-                admin(&["-m", "session", "-r", &id.sid.to_string(), "--logout"])?;
-                ensure!(
-                    ep.current(Path::new("/sys"))?.as_ref() != Some(id),
-                    "iSCSI logout incomplete"
-                );
-            }
-            Ok(())
-        })?;
+        Locked::open(pod, ep)?.release(Endpoint::logout)?;
         fs::remove_file(entry.path())?;
     }
     Ok(())

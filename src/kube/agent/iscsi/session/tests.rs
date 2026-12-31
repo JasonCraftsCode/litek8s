@@ -39,20 +39,63 @@ node.session.timeo.replacement_timeout = 10";
     assert!(!safe_node(&format!("{valid}\n{valid}")));
 }
 
+fn unexpected_logout(_: &Endpoint, _: &Identity) -> Result<()> {
+    panic!("unexpected iSCSI logout")
+}
+
+#[test]
+fn iscsi_journal_failure_rolls_back_only_a_fresh_login() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut first = Locked::open(&root.path().join("pods/first"), endpoint())?;
+    let journal = first.dir.join("state.json");
+    fs::create_dir(&journal)?;
+    let mut rolled_back = false;
+    let err = first
+        .attach(
+            None,
+            |_| Ok(id()),
+            |ep, live| {
+                assert_eq!(ep, &endpoint());
+                assert_eq!(live, &id());
+                rolled_back = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+    assert!(rolled_back && err.to_string().contains("persist iSCSI"));
+    fs::remove_dir(&journal)?;
+    drop(first);
+    let mut first = Locked::open(&root.path().join("pods/first"), endpoint())?;
+    first.attach(None, |_| Ok(id()), unexpected_logout)?;
+    drop(first);
+    let mut next = Locked::open(&root.path().join("pods/second"), endpoint())?;
+    fs::remove_file(&journal)?;
+    fs::create_dir(&journal)?;
+    assert!(
+        next.attach(Some(id()), |_| panic!(), unexpected_logout)
+            .is_err()
+    );
+    Ok(())
+}
+
 #[test]
 fn iscsi_session_recovery_shares_luns_and_retries_last_logout() -> Result<()> {
     let root = tempfile::tempdir()?;
     let open = |uid: &str| Locked::open(&root.path().join("pods").join(uid), endpoint());
     let mut first = open("one")?;
     assert!(open("two").is_err());
-    assert!(first.attach(None, |_| bail!("login unavailable")).is_err());
-    assert_eq!(first.attach(None, |_| Ok(id()))?, id());
+    assert!(
+        first
+            .attach(None, |_| bail!("login unavailable"), unexpected_logout)
+            .is_err()
+    );
+    assert_eq!(first.attach(None, |_| Ok(id()), unexpected_logout)?, id());
     drop(first);
     // Re-enter from disk for another LUN in the same Pod and a second Pod.
     for uid in ["one", "two"] {
         let mut session = open(uid)?;
         assert_eq!(
-            session.attach(Some(id()), |_| panic!("duplicate login"))?,
+            session.attach(Some(id()), |_| panic!("duplicate login"), unexpected_logout)?,
             id()
         );
     }
@@ -79,8 +122,12 @@ fn iscsi_never_adopts_foreign_or_replaced_sessions() -> Result<()> {
     let root = tempfile::tempdir()?;
     let pod = root.path().join("pods/p");
     let mut locked = Locked::open(&pod, endpoint())?;
-    assert!(locked.attach(Some(id()), |_| panic!()).is_err());
-    locked.attach(None, |_| Ok(id()))?;
+    assert!(
+        locked
+            .attach(Some(id()), |_| panic!(), unexpected_logout)
+            .is_err()
+    );
+    locked.attach(None, |_| Ok(id()), unexpected_logout)?;
     for other in [
         None,
         Some(Identity { sid: 8, ..id() }),
@@ -92,7 +139,7 @@ fn iscsi_never_adopts_foreign_or_replaced_sessions() -> Result<()> {
     ] {
         assert!(
             locked
-                .attach(other, |_| panic!("unauthorized login"))
+                .attach(other, |_| panic!("unauthorized login"), unexpected_logout)
                 .is_err()
         );
     }
