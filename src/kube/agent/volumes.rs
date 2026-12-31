@@ -1098,30 +1098,30 @@ impl<R: PodRuntime> Agent<R> {
                 let cm_name = s(src, "/name");
                 let optional = src.get("optional").and_then(Value::as_bool) == Some(true);
                 match self.lookup_for_pod(pod, "configmaps", ns, cm_name).await? {
-                    Some(cm) => project(&stage, &object_data(&cm, false), src.get("items"), default_mode(src), optional, &format!("configmap {cm_name}"))?,
+                    Some(cm) => project(stage.path(), &object_data(&cm, false), src.get("items"), default_mode(src), optional, &format!("configmap {cm_name}"))?,
                     None if optional => {}
                     None => return Err(format!("configmap \"{cm_name}\" not found")),
                 }
-                publish(&dir, &stage, fs_group)?;
+                publish_projection(&dir, stage, fs_group, self.projection_label(pod, pod_dir, &name, microvm)?).await?;
                 Prepared::Dir(dir)
             } else if let Some(src) = volume.get("secret").filter(|source| !source.is_null()) {
                 let stage = begin_write(&dir)?;
                 let secret_name = s(src, "/secretName");
                 let optional = src.get("optional").and_then(Value::as_bool) == Some(true);
                 match self.lookup_for_pod(pod, "secrets", ns, secret_name).await? {
-                    Some(sec) => project(&stage, &object_data(&sec, true), src.get("items"), default_mode(src), optional, &format!("secret {secret_name}"))?,
+                    Some(sec) => project(stage.path(), &object_data(&sec, true), src.get("items"), default_mode(src), optional, &format!("secret {secret_name}"))?,
                     None if optional => {}
                     None => return Err(format!("secret \"{secret_name}\" not found")),
                 }
-                publish(&dir, &stage, fs_group)?;
+                publish_projection(&dir, stage, fs_group, self.projection_label(pod, pod_dir, &name, microvm)?).await?;
                 Prepared::Dir(dir)
             } else if let Some(src) = volume.get("downwardAPI").filter(|source| !source.is_null()) {
                 let stage = begin_write(&dir)?;
-                self.write_downward(&stage, pod, src.get("items"), default_mode(src), node)?;
-                publish(&dir, &stage, fs_group)?;
+                self.write_downward(stage.path(), pod, src.get("items"), default_mode(src), node)?;
+                publish_projection(&dir, stage, fs_group, self.projection_label(pod, pod_dir, &name, microvm)?).await?;
                 Prepared::Dir(dir)
             } else if let Some(src) = volume.get("projected").filter(|source| !source.is_null()) {
-                self.prepare_projected(pod, pod_dir, &name, src, node, fs_group).await?;
+                self.prepare_projected(pod, pod_dir, &name, src, node, fs_group, microvm).await?;
                 Prepared::Dir(dir)
             } else {
                 if microvm {
@@ -1148,7 +1148,6 @@ impl<R: PodRuntime> Agent<R> {
             if !microvm && super::selinux::enabled() && matches!(self.runtime().scheme(), "crun" | "containerd") {
                 let root = match &prepared {
                     Prepared::Named { volume, .. } => self.runtime().volume_path(volume),
-                    Prepared::Dir(dir) => Some(dir.clone()),
                     #[cfg(target_os = "linux")]
                     Prepared::Static { path, host_path_type: None, lease: Some(_), .. } => Some(PathBuf::from(path)),
                     _ => None,
@@ -1185,20 +1184,22 @@ impl<R: PodRuntime> Agent<R> {
         Ok(out)
     }
 
+    fn projection_label(&self, pod: &Value, pod_dir: &Path, name: &str, microvm: bool) -> Result<Option<String>, String> {
+        if microvm || !super::selinux::enabled() || !matches!(self.runtime().scheme(), "crun" | "containerd") {
+            return Ok(None);
+        }
+        super::selinux::volume_label(pod, pod_dir, name, false).map_err(|e| format!("{e:#}"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn prepare_projected(
-        &self, pod: &Value, pod_dir: &Path, name: &str, source: &Value, node: &Value, fs_group: Option<u32>,
+        &self, pod: &Value, pod_dir: &Path, name: &str, source: &Value, node: &Value, fs_group: Option<u32>, microvm: bool,
     ) -> Result<(), String> {
         let dir = pod_dir.join("volumes").join(name);
         let stage = begin_write(&dir)?;
         let mode = source.get("defaultMode").and_then(Value::as_u64).unwrap_or(0o644) as u32;
-        let due = match self.write_projected(&stage, pod, pod_dir, name, source, mode, node).await {
-            Ok(due) => due,
-            Err(error) => {
-                let _ = std::fs::remove_dir_all(&stage);
-                return Err(error);
-            }
-        };
-        publish(&dir, &stage, fs_group)?;
+        let due = self.write_projected(stage.path(), pod, pod_dir, name, source, mode, node).await?;
+        publish_projection(&dir, stage, fs_group, self.projection_label(pod, pod_dir, name, microvm)?).await?;
         if let Some(due) = due {
             let path = pod_dir.join("token-refresh");
             std::fs::create_dir_all(&path).map_err(|error| error.to_string())?;
@@ -1210,7 +1211,7 @@ impl<R: PodRuntime> Agent<R> {
 
     /// Reconcile only projected volumes with tokens due for renewal. Each
     /// volume remains on its last successfully published version on failure.
-    pub(super) async fn refresh_tokens(&self, pod: &Value, pod_dir: &Path, node: &Value, now: i64) -> Option<i64> {
+    pub(super) async fn refresh_tokens(&self, pod: &Value, pod_dir: &Path, node: &Value, now: i64, microvm: bool) -> Option<i64> {
         let mut next = None;
         let fs_group = pod.pointer("/spec/securityContext/fsGroup").and_then(Value::as_u64).map(|g| g as u32);
         for volume in pod.pointer("/spec/volumes").and_then(Value::as_array).into_iter().flatten() {
@@ -1225,7 +1226,7 @@ impl<R: PodRuntime> Agent<R> {
             let read_due = || std::fs::read_to_string(&path).ok().and_then(|text| text.parse::<i64>().ok());
             let mut due = read_due().unwrap_or(now);
             if due <= now {
-                due = match self.prepare_projected(pod, pod_dir, name, projection, node, fs_group).await {
+                due = match self.prepare_projected(pod, pod_dir, name, projection, node, fs_group, microvm).await {
                     Ok(()) => read_due().filter(|due| *due > now).unwrap_or(now + 5),
                     Err(_) => now + 5,
                 };
@@ -1362,20 +1363,38 @@ fn projected_token_due(token: &str) -> Option<i64> {
 
 /// Start writing a new version of a projected volume: a fresh hidden
 /// directory next to the current one (the kubelet's atomic writer layout).
-fn begin_write(dir: &Path) -> Result<PathBuf, String> {
+fn begin_write(dir: &Path) -> Result<tempfile::TempDir, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
-    let stamp = chrono::Utc::now().format("..%Y_%m_%d_%H_%M_%S.%f").to_string();
-    let stage = dir.join(stamp);
-    std::fs::create_dir_all(&stage).map_err(|e| format!("failed to create {}: {e}", stage.display()))?;
-    Ok(stage)
+    let stamp = chrono::Utc::now().format("..%Y_%m_%d_%H_%M_%S.%f_").to_string();
+    tempfile::Builder::new().prefix(&stamp).tempdir_in(dir)
+        .map_err(|e| format!("failed to stage projection in {}: {e}", dir.display()))
+}
+
+// Include token refreshes, which run without the normal volume setup pass.
+// The generic walker deliberately skips symlinks. Only the atomic writer
+// knows which links it owns and can label them before publishing them.
+async fn publish_projection(dir: &Path, stage: tempfile::TempDir, group: Option<u32>, label: Option<String>) -> Result<(), String> {
+    if let Some(label) = label {
+        let root = dir.to_owned();
+        let label = tokio::task::spawn_blocking(move || {
+            super::selinux::relabel(&root, &label).map(|()| label)
+        }).await.map_err(|e| e.to_string())?.map_err(|e| format!("{e:#}"))?;
+        publish(dir, stage, group, Some(&|link| super::selinux::label_projection_link(link, &label)))
+    } else {
+        publish(dir, stage, group, None)
+    }
 }
 
 /// Switch the volume to `stage` atomically: `..data` points at it and every
 /// top-level entry is a symlink through `..data`, as the kubelet lays it
 /// out (some charts look for those symlinks). Containers keep the volume
 /// directory bind-mounted, so they see the switch.
-fn publish(dir: &Path, stage: &Path, fs_group: Option<u32>) -> Result<(), String> {
+fn publish(
+    dir: &Path, version: tempfile::TempDir, fs_group: Option<u32>,
+    label_link: Option<&dyn Fn(&Path) -> anyhow::Result<()>>,
+) -> Result<(), String> {
     use std::os::unix::fs::symlink;
+    let stage = version.path();
     let io = |e: std::io::Error| format!("failed to update volume {}: {e}", dir.display());
     if let Some(gid) = fs_group {
         apply_fs_group(stage, gid);
@@ -1387,20 +1406,36 @@ fn publish(dir: &Path, stage: &Path, fs_group: Option<u32>) -> Result<(), String
         .flatten()
         .map(|e| e.file_name().to_string_lossy().to_string())
         .collect();
+    if entries.iter().any(|name| name.starts_with("..")) {
+        return Err("reserved projection entry".into());
+    }
     let tmp = dir.join("..data_tmp");
     let _ = std::fs::remove_file(&tmp);
-    symlink(&stage_name, &tmp).map_err(io)?;
-    std::fs::rename(&tmp, dir.join("..data")).map_err(io)?;
+    let install = |target: &str, link: &Path| -> Result<(), String> {
+        symlink(target, &tmp).map_err(io)?;
+        let result = label_link.map_or(Ok(()), |apply| apply(&tmp).map_err(|e| format!("{e:#}")))
+            .and_then(|()| std::fs::rename(&tmp, link).map_err(io));
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result
+    };
     for name in &entries {
         let link = dir.join(name);
         match std::fs::symlink_metadata(&link) {
-            Ok(m) if m.file_type().is_symlink() => continue,
+            Ok(m) if m.file_type().is_symlink() => {
+                if label_link.is_none() { continue; }
+                // Replace a link left by an older worker without touching its target.
+            }
             Ok(m) if m.is_dir() => std::fs::remove_dir_all(&link).map_err(io)?,
             Ok(_) => std::fs::remove_file(&link).map_err(io)?,
             Err(_) => {}
         }
-        symlink(format!("..data/{name}"), &link).map_err(io)?;
+        install(&format!("..data/{name}"), &link)?;
     }
+    install(&stage_name, &dir.join("..data"))?;
+    // Only a committed version survives an error or cancellation.
+    let _ = version.keep();
     // Drop entries and versions that are no longer current.
     for entry in std::fs::read_dir(dir).map_err(io)?.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
@@ -1759,9 +1794,9 @@ mod tests {
                 "containers": [{"name": "app"}]
             }});
             let stage = begin_write(dir.path()).unwrap();
-            write_credential(&stage, "sa/token", b"sample", 0o644, &pod).unwrap();
-            write_file(&stage, "namespace", b"ns", 0o644).unwrap();
-            publish(dir.path(), &stage, group).unwrap();
+            write_credential(stage.path(), "sa/token", b"sample", 0o644, &pod).unwrap();
+            write_file(stage.path(), "namespace", b"ns", 0o644).unwrap();
+            publish(dir.path(), stage, group, None).unwrap();
             let file = std::fs::metadata(dir.path().join("sa/token")).unwrap();
             assert_eq!(file.mode() & 0o777, mode);
             assert_eq!(file.uid(), uid);
@@ -1924,18 +1959,47 @@ mod tests {
     }
 
     #[test]
+    fn projection_labels_links_before_switch_and_retries_a_failed_rotation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let write = |token| {
+            let stage = begin_write(dir).unwrap();
+            write_file(stage.path(), "token", token, 0o600).unwrap();
+            stage
+        };
+        publish(dir, write(b"first"), None, None).unwrap();
+        let stage = write(b"second");
+        let seen = std::cell::RefCell::new(Vec::new());
+        let label = |path: &Path| {
+            let target = std::fs::read_link(path)?;
+            seen.borrow_mut().push(target.clone());
+            assert_eq!(std::fs::read(dir.join("token"))?, b"first");
+            anyhow::ensure!(target == Path::new("..data/token"), "label denied");
+            Ok(())
+        };
+        let failed = stage.path().to_owned();
+        assert_eq!(publish(dir, stage, None, Some(&label)).unwrap_err(), "label denied");
+        assert_eq!(*seen.borrow(), [PathBuf::from("..data/token"), PathBuf::from(failed.file_name().unwrap())]);
+        assert!(!failed.exists());
+        assert!(dir.join("..data_tmp").symlink_metadata().is_err());
+        assert_eq!(std::fs::read(dir.join("token")).unwrap(), b"first");
+        publish(dir, write(b"second"), None, Some(&|_| Ok(()))).unwrap();
+        assert_eq!(std::fs::read(dir.join("token")).unwrap(), b"second");
+    }
+
+    #[test]
     fn publishes_like_the_kubelet_atomic_writer() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("vol");
         let stage = begin_write(&dir).unwrap();
-        write_file(&stage, "a", b"1", 0o644).unwrap();
-        write_file(&stage, "old", b"x", 0o644).unwrap();
-        publish(&dir, &stage, None).unwrap();
+        write_file(stage.path(), "a", b"1", 0o644).unwrap();
+        write_file(stage.path(), "old", b"x", 0o644).unwrap();
+        publish(&dir, stage, None, None).unwrap();
         assert!(std::fs::symlink_metadata(dir.join("a")).unwrap().file_type().is_symlink());
         assert_eq!(std::fs::read_to_string(dir.join("a")).unwrap(), "1");
         let stage = begin_write(&dir).unwrap();
-        write_file(&stage, "a", b"2", 0o644).unwrap();
-        publish(&dir, &stage, None).unwrap();
+        write_file(stage.path(), "a", b"2", 0o644).unwrap();
+        publish(&dir, stage, None, None).unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("a")).unwrap(), "2");
         assert!(!dir.join("old").exists() && std::fs::symlink_metadata(dir.join("old")).is_err());
         let versions = std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.path().is_dir() && !e.path().is_symlink()).count();

@@ -494,6 +494,35 @@ pub(super) fn unpublish_local(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Only for a new link in the worker-owned atomic projection directory.
+/// Never follow its destination or walk links in user-provided volumes.
+pub(super) fn label_projection_link(path: &Path, label: &str) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = path.symlink_metadata()?;
+        ensure!(meta.is_symlink() && meta.nlink() == 1, "invalid projection link");
+        let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
+        // SAFETY: path is NUL-terminated, label remains live for the call
+        // and lsetxattr operates on the link inode itself.
+        let rc = unsafe {
+            libc::lsetxattr(
+                path.as_ptr(),
+                c"security.selinux".as_ptr(),
+                label.as_ptr().cast(),
+                label.len(),
+                0,
+            )
+        };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error()).context("label projection link");
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    bail!("SELinux unavailable for {} ({label})", path.display())
+}
+
 /// Call only for runtime-owned roots, never a Pod-provided bind source.
 pub(super) fn relabel(path: &Path, label: &str) -> Result<()> {
     #[cfg(target_os = "linux")]

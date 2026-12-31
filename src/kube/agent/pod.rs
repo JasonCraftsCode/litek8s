@@ -4517,7 +4517,7 @@ impl<R: PodRuntime> Worker<R> {
             }
         }
         let now = chrono::Utc::now().timestamp();
-        if let Some(due) = self.agent.refresh_tokens(&self.pod, &self.dir, &self.node, now).await {
+        if let Some(due) = self.agent.refresh_tokens(&self.pod, &self.dir, &self.node, now, self.microvm).await {
             self.wake_in(Duration::from_secs((due - now).clamp(1, 3600) as u64));
         }
         let Some(due) = podcert::next_due(&self.dir) else { return };
