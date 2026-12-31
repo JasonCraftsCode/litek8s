@@ -182,7 +182,7 @@ pub enum MountSource {
     LocalMedia { path: String, subpath: Option<String> },
     /// A node path with an optional subPath that must be pinned before launch.
     HostPath { path: String, subpath: Option<String>, create_dir: bool },
-    /// A bind source provided by a device plugin, which must already exist.
+    /// An existing bind source supplied by a device plugin or pinned by the worker.
     ExistingBind(String),
     /// A mount of an immutable filesystem from the runtime's image store.
     Image { path: std::path::PathBuf, subpath: Option<String> },

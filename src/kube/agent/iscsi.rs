@@ -17,6 +17,12 @@ use tokio::sync::watch;
 mod session;
 pub(super) const MARKERS: &str = "iscsi-references";
 
+// CRI can consume a verified host mount. Only direct crun carries the
+// exclusive descriptor through raw device publication.
+pub(super) fn supports(runtime: &str, block: bool) -> bool {
+    runtime == "crun" || (runtime == "containerd" && !block)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Grant {
@@ -206,6 +212,16 @@ impl Request {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn iscsi_cri_accepts_only_filesystem_publications() {
+        for block in [false, true] {
+            assert!(supports("crun", block));
+            assert_eq!(supports("containerd", block), !block);
+            assert!(!supports("docker", block));
+            assert!(!supports("microvm", block));
+        }
+    }
 
     #[test]
     fn iscsi_grant_is_scoped_to_one_owner_mode_and_lun() -> Result<()> {

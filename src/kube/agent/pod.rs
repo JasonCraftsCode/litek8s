@@ -3915,9 +3915,13 @@ impl<R: PodRuntime> Worker<R> {
                     } else {
                         publication.pin(&c.name, index, &sub).map_err(|e| subpath_error(&e))?
                     };
-                    MountSource::LocalMedia {
-                        path: path.to_str().ok_or("non-UTF8 local mount")?.to_owned(),
-                        subpath: None,
+                    let path = path.to_str().ok_or("non-UTF8 local mount")?.to_owned();
+                    if publication.iscsi().is_some() && self.agent.runtime().scheme() == "containerd" {
+                        // The worker verified the root or pinned the selected
+                        // object above. Never pass an unresolved subPath to CRI.
+                        MountSource::ExistingBind(path)
+                    } else {
+                        MountSource::LocalMedia { path, subpath: None }
                     }
                 }
                 #[cfg(target_os = "linux")]

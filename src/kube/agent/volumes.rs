@@ -877,10 +877,10 @@ impl<R: PodRuntime> Agent<R> {
         claim: Option<ClaimMount>, block: bool) -> Result<Prepared, String>
     {
         let uid = s(pod, "/metadata/uid");
-        if self.runtime().scheme() != "crun" || !super::registered::component(uid)
+        if !super::iscsi::supports(self.runtime().scheme(), block) || !super::registered::component(uid)
             || !super::registered::component(name) || util::is_deleting(pod)
         {
-            return Err(format!("iscsi volume {name:?} requires a live crun Pod"));
+            return Err(format!("iscsi volume {name:?} requires a live crun Pod or a containerd filesystem Pod"));
         }
         let dir = self.config().root_dir.join("pods").join(uid);
         let read_only = target.read_only || claim.as_ref().is_some_and(|c| c.read_only);

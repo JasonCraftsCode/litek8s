@@ -544,7 +544,7 @@ impl CriPods {
                 );
                 if matches!(&mount.source, MountSource::ExistingBind(_)) {
                     std::fs::metadata(path)
-                        .with_context(|| format!("device plugin bind source {path}"))?;
+                        .with_context(|| format!("missing CRI bind source {path}"))?;
                 }
                 path.clone()
             }
