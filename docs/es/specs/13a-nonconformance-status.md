@@ -7193,7 +7193,7 @@ etiqueta con el UID completo y los emptyDirs declarados tras retirar
 los contenedores. Pasaron la regresión y otras 15 pruebas de limpieza.
 Si falla el inventario del runtime, se mantiene la recogida de huérfanos.
 
-Mantener 2343 y 2406 sin ejecutar. La prueba original en
+En ese punto quedaban sin ejecutar 2343 y 2406. La prueba original en
 testsuites/subpath.go:1093 exige
 `/var/lib/kubelet/pods/<UID>/volume-subpaths/*/*/*`. Los destinos
 nativos están bajo `pods/<UID>/nfs-volumes/<volume>/volume-subpaths`.
@@ -7244,7 +7244,7 @@ los procesos originales se confirmó la salida cero de la compilación
 PGO y de la prueba de regresión. No hubo reintentos. Se retiraron todos
 los invitados, discos, conmutadores, claves y permisos de la prueba.
 
-**Conjunto NFS original.** De los 104 casos previstos se ejecutaron
+**Conjunto NFS original tras el cuarto lote.** De los 104 casos previstos se ejecutaron
 102 y pasaron 100 en varias revisiones, incluidos los 49 P0. Fallaron
 1073 y 1074. No se omitió ningún caso seleccionado. Quedan sin ejecutar
 2343 y 2406. Los 117 registros conservan los nueve intentos fallidos,
@@ -7259,27 +7259,138 @@ resultados sin verificar y una ejecución incompleta.
 | evidence/attempts.csv | `05d8432d5b5deedb2ca0f2caefaf52c3df9e67f585ea6b193f8822bb55d03835` |
 | SHA256SUMS | `888170c7612f13833006da1d7a5fc84f14824ea59dd59a83634f9c96975d26ff` |
 
+**Cuatro casos pendientes en Fedora KVM.** Con `4f7946ef` el agente
+publica los montajes bind reales de NFS en
+`pods/<UID>/volume-subpaths/nfs~<volumen>` bajo el directorio del nodo.
+Los montajes anteriores conservan su propietario y ubicación. El montaje
+de la exportación y el registro de intención siguen en el árbol privado
+de NFS. No se simularon montajes ni se cambió el plazo de limpieza.
+
+Cada uno de los tres invitados nuevos de Fedora 45 tenía una vCPU, 512 MiB,
+discos separados de 8 GiB para el sistema y los datos, SELinux en modo
+enforcing, containerd 2.4.3 con SELinux y crictl v1.37.0. Los agentes usaron
+`--node-dir=/var/lib/kubelet --disable-csi`. El inicio automático de CSI
+creaba el directorio de Pods antes de la comprobación del almacén nuevo.
+Se mantuvo esa comprobación. La API y los agentes coincidían con el binario
+Linux amd64. Se verificaron ambos parches inversos y las 3.393 entradas.
+Cada ID se ejecutó por separado con v1.37.3 sin modificar y semilla 137003.
+En los cuatro casos, el controlador y el verificador devolvieron 1 y cada
+informe JUnit registró un fallo.
+
+* 1073 y 1074 usaron el proveedor local con SSH. Ambos montaron el servidor
+  de la prueba por TCP v3. El cliente activo leyó lo escrito (22 bytes en
+  el servidor). El otro cliente durmió. Tras detener nfsd, las primeras
+  muestras sin montaje ni directorio del UID llegaron 1,232 s y 1,769 s
+  después de los respectivos plazos de gracia de la API, medidos en segundos
+  enteros. El PID del agente se mantuvo y el servidor seguía caído. Un Pod
+  independiente en otro nodo superó 157/157 sondas exec, 52 durante los cortes.
+* Ambos casos exigen que DeletePodWithWait falle en
+  `test/e2e/node/kubelet.go:424`. El borrado tuvo éxito. No se alcanzaron
+  las comprobaciones del montaje persistente, el reinicio del servidor ni la
+  limpieza posterior. Mantener abiertos ambos fallos y conservar la retirada
+  inmediata cuando el runtime confirme que ha eliminado los contenedores.
+* 2343 y 2406 usaron el proveedor skeleton. El aprovisionador original v4.0.8
+  inició Ganesha pero SELinux denegó el acceso al enlace del token proyectado.
+  Los enlaces `token` y `..data` tenían `container_var_lib_t:s0` y el archivo
+  ordinario tenía `container_file_t` y las categorías del Pod. Los PVC agotaron
+  el plazo antes de comprobar la recuperación. Se identificaron por UID y se
+  eliminaron las dos StorageClasses restantes. No se recogió el contenido de
+  los tokens. Se retiraron invitados, permisos, montajes, claves y redes.
+
+El control privilegiado pasó con ambos protocolos tras habilitar v4.0 y
+reintentar mountd. Desmontó y volvió a fijar el bind real. Pasaron las 19
+pruebas de subPath. En la primera ejecución de NFS pasaron 12/13. La prueba
+de limpieza detectó un bloqueo ocupado tras cerrar el descriptor. Pasaron
+tres repeticiones en paralelo y una en serie sin cambios. La causa sigue
+sin confirmarse. Los controles y repeticiones no suman éxitos nuevos.
+
+| Linux amd64 | SHA-256 |
+| --- | --- |
+| 4f7946ef tar.gz | `b4c8bcce145f6bbaf2378d1f4596cd097c6f2d4df0f2c85d179662b33acf7f0a` |
+| sources.sha256 | `9241598962be0d30f131d69fe9ecbf0f552c965a765beb67d9db5b363a69b10a` |
+| PGO ×64 | `3a7f2fc044dcdc9d1fe9a8402920f19da91cda8f853690b4cf6735a3385cb411` |
+| evidence/attempts.csv | `7c2a67688671375f7f0ab102f3f8967de256390c05b8490fdb42ffd2de98b69d` |
+| evidence/index.json | `d231cdde4de4021c1c31ea56e9a4998bf2e82470dd1ef34fb9e344ffa81691cf` |
+| SHA256SUMS | `dcfe1b7e90e2b5c8c08da567de6ac503e861babc0c0f995002d2d542fe2354de` |
+
+**Recuperación con SELinux en modo enforcing.** En `e07c63a3` el escritor
+atómico etiqueta sus propios enlaces antes de cambiar de versión. Descarta
+las versiones sin publicar si falla el etiquetado. El recorrido genérico
+de volúmenes sigue omitiendo los enlaces. Los cuatro aprovisionadores se
+ejecutaron confinados. Ambos enlaces y el archivo del token tenían las
+categorías del Pod y `container_file_t`. No hubo denegaciones de acceso al
+token ni cambios manuales de etiqueta.
+
+El sexto lote usó el mismo perfil de tres nodos con invitados nuevos.
+Tras preparar paquetes con 2 GiB, reiniciaron con 512 MiB antes del
+despliegue. La compilación PGO pasó tras crear el directorio privado que
+faltaba. Se verificaron los dos parches inversos, las 3.393 entradas de
+código y los resúmenes de los procesos de la API y los agentes. Pasaron
+al primer intento las pruebas Linux de proyección (8), NFS (13) y
+subPath (19). Cada una de las cuatro selecciones individuales de v1.37.3
+registró un éxito en JUnit y código de salida cero del controlador y del
+verificador exacto, con un proceso de prueba y semilla 137003.
+
+| Paso | ID | TCP | ID del montaje raíz | Tiempo entre las primeras muestras de ausencia y recuperación del bind |
+| --- | --- | --- | --- | --- |
+| E119 | 2343 | v3 | 284 | 925 ms |
+| E120 | 2406 | v4.0 | 287 | 816 ms |
+
+El proveedor skeleton ejecutó el auxiliar privilegiado HostExec original.
+El muestreo captó `umount --lazy` en 2343 y no alcanzó a registrar el breve
+proceso en 2406. En ambos casos desapareció el bind real antes de
+`crictl stop` y se mantuvo el montaje base. Linux reutilizó los ID del
+bind. Containerd confirmó ambas paradas. El bind se recuperó y cada
+contenedor reinició una vez con otro ID. El agente conservó el PID 1608.
+Al borrar los Pods desaparecieron ambos directorios de UID y sus montajes.
+
+El proveedor local con SSH repitió con éxito 2355 y 2418. Los reinicios
+reales del agente cambiaron el PID de 1608 a 5406 y luego a 7074.
+Se reanudaron los latidos y no quedaron montajes de los UID. No suman
+éxitos nuevos. Las comprobaciones finales no encontraron contenedores
+de carga, entradas de Pods, permisos ni montajes NFS. Se retiraron todos
+los invitados, discos, puertos, conmutador, túnel, credenciales y
+compilaciones temporales del lote. Se verificaron los 313 archivos de
+evidencia y se conservaron intactos los manifiestos anteriores.
+
+**Resultados acumulados de NFS.** Se ejecutaron los 104 ID previstos.
+Pasaron 102, incluidos los 49 P0. Fallaron 1073 y 1074. No se omitió
+ninguno ni quedan casos sin ejecutar. Los 125 registros incluyen 102
+primeros éxitos, 13 fallos, siete repeticiones con los controles 2328,
+2391 y 2577, dos resultados sin verificar y una ejecución incompleta.
+Solo 2343 y 2406 suman éxitos nuevos en este seguimiento.
+
+| Linux amd64 | SHA-256 |
+| --- | --- |
+| e07c63a3 tar.gz | `9c489fdceb94ea124be196deaa2e0a5c0be05a823a38118f8924d9d16b40f218` |
+| sources.sha256 | `bd1680e868260692cd1e85d4e6839a7bfa1e9f90728ce3ec083745b6fa844c85` |
+| PGO ×64 | `b3141023a67cf353b2801daf1b8f0281bb585842d97c13776fe104e5162c893e` |
+| evidence/attempts.csv | `0a6bfabd5556e68daecbec12558aa0e8c07e4b7155ba2c678d77c34505005771` |
+| evidence/index.json | `4067824d2b6c856ad608622f1e1e56872643688de3d78ef231faaaec63b15236` |
+| evidence/attestations.json | `73f295422eacec5e08fbbb66941efc8d605daa0f8c15349ffb0af48d869d3ade` |
+| SHA256SUMS | `6f804d08926c492d1569b009aab8bd828cae8fdabf5fe70e3573fad536053d0d` |
+
 ### Punto de control
 
-**1.648 candidatos de litek8s, 5 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos sin clasificar.**
-De los 900 éxitos de la campaña, 113 coinciden con los 861
+**1.650 candidatos de litek8s, 3 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos sin clasificar.**
+De los 902 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
-casos iniciales, 681 tienen éxitos nuevos y 1.096 una decisión de alcance.
+casos iniciales, 683 tienen éxitos nuevos y 1.094 una decisión de alcance.
 Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 
 | Casos pendientes al inicio | Casos |
 | --- | ---: |
-| Éxitos nuevos | 681 |
+| Éxitos nuevos | 683 |
 | Falta el entorno o la plataforma | 636 |
-| Capacidad no admitida | 151 |
+| Capacidad no admitida | 149 |
 | Combinación excluida | 168 |
 | Función opcional desactivada de forma predeterminada | 89 |
 | Falta un componente | 37 |
 | Legado, omisión incondicional o API retirada | 15 |
 | **Total** | **1.777** |
 
-De las 1.096 decisiones de alcance, 1.091 siguen confirmadas. Continúan en revisión
-4 casos NFS y el
+De las 1.094 decisiones de alcance, 1.091 siguen confirmadas. Continúan en revisión
+2 casos NFS y el
 [1011](#limpieza-de-dispositivos-ante-fallos-parciales), pendiente de que
 una reserva independiente sobreviva a la eliminación forzada.
 
@@ -7292,12 +7403,12 @@ Estas comprobaciones no certifican la versión final.
 | Ruta | Con éxito | Sin éxito | Total |
 | --- | ---: | ---: | ---: |
 | Integrada | 1.133 | 45 | 1.178 |
-| Ampliada | 515 | 23 | 538 |
-| Subtotal planificado | 1.648 | 68 | 1.716 |
-| Revisión | 0 | 1.028 | 1.028 |
+| Ampliada | 517 | 23 | 540 |
+| Subtotal planificado | 1.650 | 68 | 1.718 |
+| Revisión | 0 | 1.026 | 1.026 |
 
-De los 1.219 casos reabiertos, 301 tienen nuevos éxitos (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones, 29 E-SEL, 1 E-CSI-CRI, 4 E-CSI-restart, 28 E-local-restart, 8 E-NFS-restart, 4 E-iSCSI-restart, 11 E-SEL-metrics, 3 E-SEL-status, 100 de NFS nativo).
+De los 1.219 casos reabiertos, 303 tienen nuevos éxitos (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones, 29 E-SEL, 1 E-CSI-CRI, 4 E-CSI-restart, 28 E-local-restart, 8 E-NFS-restart, 4 E-iSCSI-restart, 11 E-SEL-metrics, 3 E-SEL-status, 102 de NFS nativo).
 Sigue en revisión uno de los 31 fallos P0. Los 23 casos B18 previamente
 abiertos cuentan con éxitos integrados verificados en `300eaf6d`.
 
-**Siguiente lote.** Investigar los tiempos de borrado de NFS y la compatibilidad con las rutas de subPath de la suite. Mantener el fallo de 1011 hasta independizar la reserva del dispositivo. Repetir 1192 y 1193 por su inestabilidad anterior y 992 y 994 tras los cambios de limpieza de DRA en la compilación final.
+**Siguiente lote.** Revisar 1073 y 1074 si cambia la expectativa de la prueba original o un cliente real bloquea la retirada de contenedores. Mantener el fallo de 1011 hasta independizar la reserva del dispositivo. Repetir 1192 y 1193 por su inestabilidad anterior y 992 y 994 tras los cambios de limpieza de DRA en la compilación final.

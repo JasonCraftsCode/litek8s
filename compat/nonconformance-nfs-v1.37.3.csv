@@ -1,6 +1,6 @@
 id,priority,fixture,outcome,attempts,pass_revision
-1073,P2,E-NFS-outage,failed,1,
-1074,P2,E-NFS-outage,failed,1,
+1073,P2,E-NFS-outage,failed,2,
+1074,P2,E-NFS-outage,failed,2,
 1533,P1,E-NFS-provision,passed,2,97a4afd5
 2329,P1,E-NFS-native-3,passed,1,97a4afd5
 2332,P1,E-NFS-native-3,passed,1,97a4afd5
@@ -9,7 +9,7 @@ id,priority,fixture,outcome,attempts,pass_revision
 2340,P0,E-NFS-subpath-3,passed,1,dc769176
 2341,P0,E-NFS-subpath-3,passed,1,dc769176
 2342,P0,E-NFS-subpath-3,passed,1,dc769176
-2343,P1,E-NFS-subpath-3,unrun,0,
+2343,P1,E-NFS-bind-recovery-3,passed,2,e07c63a3
 2344,P1,E-NFS-subpath-3,passed,1,45109dc1
 2345,P0,E-NFS-subpath-3,passed,1,45109dc1
 2346,P1,E-NFS-subpath-3,passed,1,45109dc1
@@ -21,7 +21,7 @@ id,priority,fixture,outcome,attempts,pass_revision
 2352,P1,E-NFS-subpath-3,passed,1,dc769176
 2353,P1,E-NFS-subpath-3,passed,1,dc769176
 2354,P0,E-NFS-subpath-restart-3,passed,1,dc769176
-2355,P0,E-NFS-subpath-restart-3,passed,2,f88cfe44
+2355,P0,E-NFS-subpath-restart-3,passed,3,f88cfe44
 2356,P0,E-NFS-subpath-3,passed,1,dc769176
 2357,P0,E-NFS-native-3,passed,1,97a4afd5
 2358,P1,E-NFS-exec-3,passed,1,45109dc1
@@ -53,7 +53,7 @@ id,priority,fixture,outcome,attempts,pass_revision
 2403,P0,E-NFS-subpath-4,passed,1,dc769176
 2404,P0,E-NFS-subpath-4,passed,1,dc769176
 2405,P0,E-NFS-subpath-4,passed,1,dc769176
-2406,P1,E-NFS-subpath-4,unrun,0,
+2406,P1,E-NFS-bind-recovery-4,passed,2,e07c63a3
 2407,P1,E-NFS-subpath-4,passed,1,45109dc1
 2408,P0,E-NFS-subpath-4,passed,1,45109dc1
 2409,P1,E-NFS-subpath-4,passed,1,45109dc1
@@ -65,7 +65,7 @@ id,priority,fixture,outcome,attempts,pass_revision
 2415,P1,E-NFS-subpath-4,passed,1,dc769176
 2416,P1,E-NFS-subpath-4,passed,1,dc769176
 2417,P0,E-NFS-subpath-restart-4,passed,1,dc769176
-2418,P0,E-NFS-subpath-restart-4,passed,2,f88cfe44
+2418,P0,E-NFS-subpath-restart-4,passed,3,f88cfe44
 2419,P0,E-NFS-subpath-4,passed,1,dc769176
 2420,P0,E-NFS-native-4,passed,1,97a4afd5
 2421,P1,E-NFS-exec-4,passed,1,45109dc1
