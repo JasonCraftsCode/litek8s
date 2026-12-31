@@ -7536,27 +7536,62 @@ archivos de evidencia conservados.
 | evidence/timings.csv | `3d58140d6a86b4e83c36ac48469d6b1684dc3768c47bf9eb31d49af6e6836ae8` |
 | SHA256SUMS | `d48d053235d7834ee8ef8d699abdd98dc528a699b546628aedf7ad9c598b4b85` |
 
+### Repetición de PV locales nativos en Fedora KVM · 2026-12-30
+
+De los [45 casos originales](../../../compat/nonconformance-local-media-v1.37.3.csv)
+se ejecutaron **44 con 39 éxitos nuevos (30 P0), cinco fallos, cero omisiones
+y uno sin ejecutar**. Los [47 intentos](../../../compat/nonconformance-local-media-attempts-v1.37.3.csv)
+incluyen el tiempo agotado en Ubuntu para 2027 con `726aed8f` y los intentos
+interrumpidos de 2020 y 2022 sin JUnit final. Los tres pasaron en invitados
+Fedora nuevos. Al repetir la comprobación exacta del catálogo coincidieron
+los códigos de salida de los 17 informes completos.
+
+El ejecutor original v1.37.3 usó el proveedor local, un proceso de prueba y
+la semilla 137003. Cada nodo tenía un disco de prueba de 1 GiB en `/tmp`.
+Antes del [registro](../local-volumes.md#dispositivos-locales-dedicados-en-linux),
+verifica el espacio de nombres de la solicitud vinculada, UID del PV, nodo,
+archivo de bucle, secuencia y capacidad. Comprueba que el medio esté vacío
+antes de autorizar ext4 y deja Block intacto. En Fedora Cloud 45 con SELinux
+en modo obligatorio, container-selinux 2.251.0 y crun 1.29.1, `eb0a37fa`
+verificó la etiqueta de montaje y rechazó etiquetas incompatibles. Ambas
+compilaciones superaron 42 controles y cinco pruebas en invitados. El agente
+y la API en ejecución coincidieron con el binario instalado.
+
+| Resultado | ID y observaciones |
+| --- | --- |
+| Bloque · 10 éxitos | 2015, 2020, 2022, 2025–2027, 2595–2596, 2600–2601. El PID del nodo cambió de 1190 a 2935 con la API activa. El mismo Pod leyó los datos. El modo incorrecto produjo FailedMount. El dispositivo sin usar estuvo ausente en el contenedor. |
+| Sistema de archivos vacío · 29 éxitos | 2028–2032, 2034–2043, 2046–2049, 2054, 2059, 2061, 2609–2615. Se observaron el UUID asignado, lectura del mismo Pod tras reiniciar, cambios de grupo y montajes simultáneos. En 2042 y 2043 hubo dos reinicios y luego estabilidad. 2020 y 2059 verifican el modo y el arranque. El rechazo de escrituras tiene controles locales separados. |
+| Fallos · 5 | 2013 y 2014 exigen enlaces de dispositivos de kubelet antes de detener el nodo. 2044 y 2045 encontraron ext4 pero faltaban entradas de volume-subpaths. 2033 agotó el tiempo antes del desmontaje. Verifica las rutas reales por Pod y la limpieza antes de repetir estas pruebas. |
+| Sin ejecutar · 1 | 2585 proporciona un directorio montado y una asignación nominal de 2 GiB sobre un bucle de 20 MiB. Concilia el tamaño real y la autorización del montaje antes de ampliar. Los controles de ampliación directa no suman crédito. |
+
+Las pruebas privadas de Fedora en `litek8s-726aed8f.uDOyWGcM/evidence`
+conservan los nombres exactos, registros de compilaciones e imágenes, informes
+y registros de limpieza. Pasó la auditoría de 463 archivos. El clúster
+interrumpido solo permitió verificación sin conexión. Se comprobó que no
+quedaron invitados, discos, claves, túneles ni réplicas de registro propios.
+
+
 ### Punto de control
 
-**1.650 candidatos de litek8s, 48 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos sin clasificar.**
-De los 902 éxitos de la campaña, 113 coinciden con los 861
+**1.689 candidatos de litek8s, 9 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos sin clasificar.**
+De los 941 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
-casos iniciales, 683 tienen éxitos nuevos y 1.094 una decisión de alcance.
+casos iniciales, 722 tienen éxitos nuevos y 1.055 una decisión de alcance.
 Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 
 | Casos pendientes al inicio | Casos |
 | --- | ---: |
-| Éxitos nuevos | 683 |
+| Éxitos nuevos | 722 |
 | Falta el entorno o la plataforma | 636 |
-| Capacidad no admitida | 149 |
+| Capacidad no admitida | 110 |
 | Combinación excluida | 168 |
 | Función opcional desactivada de forma predeterminada | 89 |
 | Falta un componente | 37 |
 | Legado, omisión incondicional o API retirada | 15 |
 | **Total** | **1.777** |
 
-De las 1.094 decisiones de alcance, 1.046 siguen confirmadas. Continúan en revisión
-45 casos de PV locales nativos, 2 casos NFS y el
+De las 1.055 decisiones de alcance, 1.046 siguen confirmadas. Continúan en revisión
+6 casos de PV locales nativos, 2 casos NFS y el
 [1011](#limpieza-de-dispositivos-ante-fallos-parciales), pendiente de que
 una reserva independiente sobreviva a la eliminación forzada.
 
@@ -7569,12 +7604,12 @@ Estas comprobaciones no certifican la versión final.
 | Ruta | Con éxito | Sin éxito | Total |
 | --- | ---: | ---: | ---: |
 | Integrada | 1.133 | 45 | 1.178 |
-| Ampliada | 517 | 23 | 540 |
-| Subtotal planificado | 1.650 | 68 | 1.718 |
-| Revisión | 0 | 1.026 | 1.026 |
+| Ampliada | 556 | 23 | 579 |
+| Subtotal planificado | 1.689 | 68 | 1.757 |
+| Revisión | 0 | 987 | 987 |
 
-De los 1.219 casos reabiertos, 303 tienen nuevos éxitos (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones, 29 E-SEL, 1 E-CSI-CRI, 4 E-CSI-restart, 28 E-local-restart, 8 E-NFS-restart, 4 E-iSCSI-restart, 11 E-SEL-metrics, 3 E-SEL-status, 102 de NFS nativo).
-Siguen en revisión ocho de los 31 fallos P0, incluidos 2609–2615. Los 23 casos B18 previamente
+De los 1.219 casos reabiertos, 342 tienen nuevos éxitos (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones, 29 E-SEL, 1 E-CSI-CRI, 4 E-CSI-restart, 28 E-local-restart, 8 E-NFS-restart, 4 E-iSCSI-restart, 11 E-SEL-metrics, 3 E-SEL-status, 102 de NFS nativo, 39 de PV locales nativos).
+De los 31 fallos P0, solo 1011 sigue en revisión. Los 23 casos B18 previamente
 abiertos cuentan con éxitos integrados verificados en `300eaf6d`.
 
 **Siguiente lote.** Revisar 1073 y 1074 si cambia la expectativa de la prueba original o un cliente real bloquea la retirada de contenedores. Mantener el fallo de 1011 hasta independizar la reserva del dispositivo. Repetir 1192 y 1193 por su inestabilidad anterior y 992 y 994 tras los cambios de limpieza de DRA en la compilación final.

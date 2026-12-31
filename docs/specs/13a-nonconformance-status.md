@@ -7036,27 +7036,59 @@ grants, mounts, disks, credentials and networking were removed. All
 | evidence/timings.csv | `3d58140d6a86b4e83c36ac48469d6b1684dc3768c47bf9eb31d49af6e6836ae8` |
 | SHA256SUMS | `d48d053235d7834ee8ef8d699abdd98dc528a699b546628aedf7ad9c598b4b85` |
 
+### Native local PV replay on Fedora KVM · 2026-12-30
+
+The [45 original cases](../../compat/nonconformance-local-media-v1.37.3.csv)
+now have **44 attempted, 39 newly verified passes (30 P0), five failures,
+zero skips and one unrun**. The [47 attempts](../../compat/nonconformance-local-media-attempts-v1.37.3.csv)
+include the Ubuntu 2027 timeout on `726aed8f` and interrupted 2020 and 2022
+attempts without final JUnit. Fresh Fedora guests passed all three. Replaying
+the exact catalog checker reproduced all 17 completed report exits.
+
+The unmodified v1.37.3 driver used provider local, one test process and seed
+137003. Each worker had a dedicated 1 GiB scratch disk at `/tmp`. Match the
+bound claim namespace, PV UID, node, upstream loop file, disk sequence and
+capacity before [registration](../local-volumes.md#dedicated-local-devices-on-linux).
+Verify blank media before authorizing ext4 and leave Block untouched.
+On Fedora Cloud 45 with enforcing SELinux, container-selinux 2.251.0 and
+crun 1.29.1, `eb0a37fa` verified the requested mount label and rejected
+conflicting labels. Both builds passed 42 focused checks and five guest tests.
+The running agent and API matched the staged executable.
+
+| Outcome | IDs and observations |
+| --- | --- |
+| Raw · 10 passes | 2015, 2020, 2022, 2025–2027, 2595–2596, 2600–2601. The worker PID changed from 1190 to 2935 with the API still running. The same Pod read back its bytes. The mode mismatch produced FailedMount. The unused device was absent inside the container. |
+| Blank filesystem · 29 passes | 2028–2032, 2034–2043, 2046–2049, 2054, 2059, 2061, 2609–2615. Observed the assigned UUID, same-Pod readback after restart, group changes and concurrent mounts. Cases 2042 and 2043 restarted twice then stabilized. Cases 2020 and 2059 check mode and startup. Write denial has separate local controls. |
+| Failed · 5 | 2013 and 2014 require kubelet device symlinks before stopping the worker. 2044 and 2045 found ext4 but lacked the expected volume-subpaths entries. 2033 timed out before detaching the target. Verify actual per-Pod publication paths and teardown before retrying these disruption checks. |
+| Unrun · 1 | 2585 supplies a mounted directory and nominal 2 GiB allocation over a 20 MiB loop. Reconcile the real size and mount authority before attempting growth. Direct-device growth controls receive no credit. |
+
+Private Fedora evidence in `litek8s-726aed8f.uDOyWGcM/evidence` retains
+the exact names, build and image records, reports and teardown logs.
+The 463-file audit passed. The interrupted cluster allowed offline verification
+only. Final checks found no owned guests, disks, keys, tunnels or mirrors.
+
+
 ### Checkpoint
 
-**1,650 litek8s candidates, 48 active reviews, 0 exclusions awaiting confirmation and 0 unclassified cases.**
-Of 902 campaign passes, 113 overlap the 861 credited
+**1,689 litek8s candidates, 9 active reviews, 0 exclusions awaiting confirmation and 0 unclassified cases.**
+Of 941 campaign passes, 113 overlap the 861 credited
 [historical passes](../../compat/NONCONFORMANCE.md). Of the original
-1,777 cases, 683 have new passes and 1,094 have scope decisions.
+1,777 cases, 722 have new passes and 1,055 have scope decisions.
 These figures span revisions. No full sweep ran.
 
 | Original backlog | Cases |
 | --- | ---: |
-| New passes | 683 |
+| New passes | 722 |
 | Missing fixture or platform | 636 |
-| Unsupported capability | 149 |
+| Unsupported capability | 110 |
 | Excluded combination | 168 |
 | Optional feature disabled by default | 89 |
 | Missing component | 37 |
 | Legacy, unconditional skip or removed API | 15 |
 | **Total** | **1,777** |
 
-Of the 1,094 scope decisions, 1,046 remain confirmed. The 48 active reviews cover
-45 native local PV cases, 2 NFS cases and
+Of the 1,055 scope decisions, 1,046 remain confirmed. The 9 active reviews cover
+6 native local PV cases, 2 NFS cases and
 [1011](#device-cleanup-under-partial-failure) pending an
 independent reservation that survives force-deletion.
 
@@ -7068,12 +7100,12 @@ all 159 cached reports. These checks do not certify the release build.
 | Route | With a pass | Without a pass | Total |
 | --- | ---: | ---: | ---: |
 | Bundled | 1,133 | 45 | 1,178 |
-| Extended | 517 | 23 | 540 |
-| Planned subtotal | 1,650 | 68 | 1,718 |
-| Review | 0 | 1,026 | 1,026 |
+| Extended | 556 | 23 | 579 |
+| Planned subtotal | 1,689 | 68 | 1,757 |
+| Review | 0 | 987 | 987 |
 
-Of 1,219 reopened cases, 303 have new passes (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones, 29 E-SEL, 1 E-CSI-CRI, 4 E-CSI-restart, 28 E-local-restart, 8 E-NFS-restart, 4 E-iSCSI-restart, 11 E-SEL-metrics, 3 E-SEL-status, 102 native NFS).
-Eight of 31 P0 failures remain under review, including 2609–2615. All 23 previously open B18
+Of 1,219 reopened cases, 342 have new passes (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones, 29 E-SEL, 1 E-CSI-CRI, 4 E-CSI-restart, 28 E-local-restart, 8 E-NFS-restart, 4 E-iSCSI-restart, 11 E-SEL-metrics, 3 E-SEL-status, 102 native NFS, 39 native local).
+Only 1011 remains under review among the 31 P0 failures. All 23 previously open B18
 cases have verified bundled passes on `300eaf6d`.
 
 **Next batch.** Recheck 1073 and 1074 if the upstream expectation changes or an actual client blocks runtime removal. Keep 1011 failed pending independent device ownership. On the release build repeat 1192 and 1193 for earlier instability and 992 and 994 after the DRA cleanup changes.
