@@ -6947,7 +6947,7 @@ containers, Pod entries, grants or NFS mounts. All owned guests, disks,
 ports, switch, tunnel, credentials and temporary builds were removed.
 All 313 evidence files verified and earlier manifests remained intact.
 
-**Cumulative NFS results.** All 104 planned IDs ran. 102 passed including
+**NFS results through batch six.** All 104 planned IDs ran. 102 passed including
 all 49 P0s. 1073 and 1074 failed. None skipped or remain unrun. The 125
 execution records include 102 first passes, 13 failures, seven repeats
 including controls 2328, 2391 and 2577, two unverified results and one
@@ -6962,6 +6962,79 @@ incomplete run. Only 2343 and 2406 add credit in this follow-up.
 | evidence/index.json | `4067824d2b6c856ad608622f1e1e56872643688de3d78ef231faaaec63b15236` |
 | evidence/attestations.json | `73f295422eacec5e08fbbb66941efc8d605daa0f8c15349ffb0af48d869d3ade` |
 | SHA256SUMS | `6f804d08926c492d1569b009aab8bd828cae8fdabf5fe70e3573fad536053d0d` |
+
+**Outage investigation on `eb0a37fa`.** The stock tests refer to
+[Kubernetes issue 31272](https://github.com/kubernetes/kubernetes/issues/31272).
+They stop nfsd, request deletion immediately and expect an error. If the
+API accepts deletion, the helper waits up to five minutes for the Pod
+to disappear. The next SSH checks require both the Pod UID directory
+and a mount under `volumes/kubernetes.io~nfs` before restarting nfsd.
+The actual native target is `nfs-volumes/nfs-vol/mount` under the UID.
+A delay in API deletion alone would still fail the host checks.
+
+In v1.37.3 the kubelet waits for unmount and volume path cleanup in
+`SyncTerminatedPod` before reporting completion. The Linux NFS plugin's
+cleanup checks the path with `os.Stat` before attempting unmount. That
+lookup can require the server even after the application exits.
+The litek8s worker retries removal until the runtime inventory has
+neither a workload nor a sandbox for that UID. It then checks the local
+mount table and detaches the verified target with
+[`MNT_DETACH`](https://man7.org/linux/man-pages/man2/umount.2.html).
+Disappearance from the mount table does not prove that all pending
+writes reached the server. The API acknowledgement follows the cleanup
+attempt. A failed local detach can be retried by the orphan sweep, so
+the runs below check host state independently of the API.
+
+The seventh batch used three disposable Fedora 45 KVM nodes with the
+same small-host profile, enforcing SELinux, containerd 2.4.3,
+`--node-dir=/var/lib/kubelet` and `--disable-csi`. The stock v1.37.3
+driver ran one ID at a time with local SSH, seed 137003 and one test
+worker. Each JUnit contained just the selected case. Both driver and
+checker returned 1 at the expected-error assertion in `kubelet.go:424`.
+Neither test reached the SSH checks or server restart. Both used the
+supplied volume/nfs:1.6.0 server and hard TCP v3 mounts of /exports.
+
+Seconds from the first observed deletion event, one run each. Sampling
+and clock differences limit precision. All four clients had 30 seconds
+of grace and exited with code 137.
+
+| Client | Task exit | Mount gone | UID gone | API deleted | Server back |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1073 active | 30.35 | 31.80 | 31.80 | 31.81 | Still down |
+| 1074 sleeping | 30.90 | 31.86 | 31.90 | 31.88 | Still down |
+| Active control | 30.16 | 31.56 | 31.60 | 31.58 | 47.96 |
+| fsync control | 42.06 | 43.17 | 43.21 | 43.19 | 40.84 |
+
+In 1073, cat waited in `nfs3_proc_getattr` and `rpc_wait_bit_killable`
+until the runtime killed the container. The sleeper showed no NFS wait.
+Repeating the active loop with 7.28 seconds of outage before deletion
+put it in the same wait before shutdown. Cleanup still preceded recovery.
+
+In a separate control, dd wrote 11 bytes to a previously opened file
+and waited in `nfs_file_fsync`. The shell stayed in `nfs_file_flush`
+with SIGKILL pending. StopContainer was canceled around 35 seconds.
+After the listener returned, the task exited and removal succeeded at
+42.42 seconds. This demonstrates a real wait before detach, without
+establishing write durability or a five-minute timeout. All 291 checks
+of an unrelated Pod passed. Neither control earns credit. Keep prompt
+cleanup and both cases open. The 127 attempts now include 15 failures.
+The original 104 IDs still have 102 passes, including all 49 P0s.
+
+All 3,397 inputs and both reverse patches verified. An interruption
+left the Linux Cargo exit status unknown. The original compiler
+completed and the linked artifact, release copy, API and all worker
+binaries matched. No build or test was duplicated. All owned guests,
+grants, mounts, disks, credentials and networking were removed. All
+283 retained evidence files verified.
+
+| Linux amd64 | SHA-256 |
+| --- | --- |
+| eb0a37fa tar.gz | `9c31301d2bc1bc56315354fe572c4a9d95d8baf4840a669bec2a99cff403d754` |
+| sources.sha256 | `6d2b9b086be6d859b9eb7978993ac07ce7ed621b3de5466ed95e3ae75cba7d77` |
+| PGO | `0bf29ae2e7bdbb7d1a9c768a66ac7d83f78225566a8009226d3c61cdd7cf03be` |
+| evidence/attempts.csv | `fa9d9c4eb993d2d8c9a6f9b30dee9171fc6996927734dfe351ca37b0d15f9d8d` |
+| evidence/timings.csv | `3d58140d6a86b4e83c36ac48469d6b1684dc3768c47bf9eb31d49af6e6836ae8` |
+| SHA256SUMS | `d48d053235d7834ee8ef8d699abdd98dc528a699b546628aedf7ad9c598b4b85` |
 
 ### Checkpoint
 

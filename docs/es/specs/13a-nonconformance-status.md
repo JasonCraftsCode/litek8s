@@ -7439,7 +7439,7 @@ los invitados, discos, puertos, conmutador, túnel, credenciales y
 compilaciones temporales del lote. Se verificaron los 313 archivos de
 evidencia y se conservaron intactos los manifiestos anteriores.
 
-**Resultados acumulados de NFS.** Se ejecutaron los 104 ID previstos.
+**Resultados de NFS hasta el sexto lote.** Se ejecutaron los 104 ID previstos.
 Pasaron 102, incluidos los 49 P0. Fallaron 1073 y 1074. No se omitió
 ninguno ni quedan casos sin ejecutar. Los 125 registros incluyen 102
 primeros éxitos, 13 fallos, siete repeticiones con los controles 2328,
@@ -7455,6 +7455,86 @@ Solo 2343 y 2406 suman éxitos nuevos en este seguimiento.
 | evidence/index.json | `4067824d2b6c856ad608622f1e1e56872643688de3d78ef231faaaec63b15236` |
 | evidence/attestations.json | `73f295422eacec5e08fbbb66941efc8d605daa0f8c15349ffb0af48d869d3ade` |
 | SHA256SUMS | `6f804d08926c492d1569b009aab8bd828cae8fdabf5fe70e3573fad536053d0d` |
+
+**Investigación de la interrupción en `eb0a37fa`.** Las pruebas originales
+citan la [incidencia 31272 de Kubernetes](https://github.com/kubernetes/kubernetes/issues/31272).
+Detienen nfsd, solicitan el borrado de inmediato y esperan un error.
+Si la API acepta el borrado, el auxiliar espera hasta cinco minutos a
+que desaparezca el Pod. Antes de reiniciar nfsd, las comprobaciones por
+SSH exigen tanto el directorio del UID del Pod como un montaje bajo
+`volumes/kubernetes.io~nfs`. El destino nativo real es
+`nfs-volumes/nfs-vol/mount` bajo el UID. Retrasar solo el borrado en la
+API tampoco bastaría para superar las comprobaciones del nodo.
+
+En v1.37.3 el kubelet espera al desmontaje y a la limpieza de las rutas
+de los volúmenes en `SyncTerminatedPod` antes de comunicar la finalización.
+La limpieza del complemento NFS en Linux comprueba la ruta con `os.Stat`
+antes de intentar desmontar. Esa consulta puede requerir al servidor
+incluso después de que termine la aplicación. El agente de litek8s
+reintenta la retirada hasta que el inventario del runtime no contenga
+contenedores ni sandbox de ese UID. Luego comprueba la tabla local de
+montajes y retira el destino verificado con
+[`MNT_DETACH`](https://man7.org/linux/man-pages/man2/umount.2.html).
+Que el montaje desaparezca de la tabla no demuestra que todas las
+escrituras pendientes hayan llegado al servidor. El agente comunica la
+finalización a la API tras intentar la limpieza. Si falla el desmontaje
+local, la recogida de huérfanos puede reintentarlo. Por eso las pruebas
+siguientes comprueban el estado del nodo por separado.
+
+El séptimo lote usó tres nodos KVM desechables de Fedora 45 con el
+mismo perfil reducido, SELinux en modo enforcing, containerd 2.4.3,
+`--node-dir=/var/lib/kubelet` y `--disable-csi`. Se ejecutó cada ID
+por separado con el binario original v1.37.3, proveedor local con SSH,
+semilla 137003 y un proceso de prueba. Cada informe JUnit contenía solo
+el caso seleccionado. El controlador y el verificador devolvieron 1 en
+ambos casos porque `kubelet.go:424` esperaba un error. No se alcanzaron
+las comprobaciones SSH ni el reinicio del servidor. Ambos usaron el
+servidor volume/nfs:1.6.0 de la prueba y montajes hard de /exports por TCP v3.
+
+Segundos desde el primer evento de borrado observado, una ejecución por
+fila. El muestreo y las diferencias entre relojes limitan la precisión.
+Los cuatro clientes tuvieron 30 segundos de gracia y salieron con código 137.
+
+| Cliente | Salida | Sin montaje | Sin directorio del UID | Borrado en API | Servidor disponible |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1073 activo | 30,35 | 31,80 | 31,80 | 31,81 | Seguía caído |
+| 1074 dormido | 30,90 | 31,86 | 31,90 | 31,88 | Seguía caído |
+| Control activo | 30,16 | 31,56 | 31,60 | 31,58 | 47,96 |
+| Control fsync | 42,06 | 43,17 | 43,21 | 43,19 | 40,84 |
+
+En 1073, cat esperó en `nfs3_proc_getattr` y `rpc_wait_bit_killable`
+hasta que el runtime terminó el contenedor. El cliente dormido no mostró
+esperas de NFS. Al repetir el bucle activo tras 7,28 segundos de corte
+antes del borrado, la misma espera ya estaba presente al solicitarlo.
+La limpieza también terminó antes de la recuperación.
+
+En otro control, dd escribió 11 bytes en un archivo abierto previamente
+y esperó en `nfs_file_fsync`. El intérprete permaneció en `nfs_file_flush`
+con SIGKILL pendiente. La solicitud StopContainer se canceló hacia los
+35 segundos. Tras volver el servidor, terminó la tarea y se retiró el
+contenedor a los 42,42 segundos. Se demostró una espera real antes del
+desmontaje. No se comprobó la persistencia de la escritura ni una espera
+de cinco minutos. Pasaron las 291 comprobaciones de un Pod independiente.
+Los controles no suman éxitos. Mantener la limpieza inmediata y ambos
+casos abiertos. Los 127 intentos incluyen 15 fallos. De los 104 ID
+originales siguen pasando 102, incluidos los 49 P0.
+
+Se verificaron las 3.397 entradas y ambos parches inversos. Una interrupción
+impidió recuperar el código de salida de Cargo en Linux. El compilador
+original terminó y coincidieron el ejecutable enlazado, la copia de
+distribución y los binarios de la API y de todos los agentes. No se
+duplicaron compilaciones ni pruebas. Se retiraron los invitados, permisos,
+montajes, discos, credenciales y redes del lote. Se verificaron los 283
+archivos de evidencia conservados.
+
+| Linux amd64 | SHA-256 |
+| --- | --- |
+| eb0a37fa tar.gz | `9c31301d2bc1bc56315354fe572c4a9d95d8baf4840a669bec2a99cff403d754` |
+| sources.sha256 | `6d2b9b086be6d859b9eb7978993ac07ce7ed621b3de5466ed95e3ae75cba7d77` |
+| PGO | `0bf29ae2e7bdbb7d1a9c768a66ac7d83f78225566a8009226d3c61cdd7cf03be` |
+| evidence/attempts.csv | `fa9d9c4eb993d2d8c9a6f9b30dee9171fc6996927734dfe351ca37b0d15f9d8d` |
+| evidence/timings.csv | `3d58140d6a86b4e83c36ac48469d6b1684dc3768c47bf9eb31d49af6e6836ae8` |
+| SHA256SUMS | `d48d053235d7834ee8ef8d699abdd98dc528a699b546628aedf7ad9c598b4b85` |
 
 ### Punto de control
 

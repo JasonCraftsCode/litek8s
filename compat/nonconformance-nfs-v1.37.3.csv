@@ -1,6 +1,6 @@
 id,priority,fixture,outcome,attempts,pass_revision
-1073,P2,E-NFS-outage,failed,2,
-1074,P2,E-NFS-outage,failed,2,
+1073,P2,E-NFS-outage,failed,3,
+1074,P2,E-NFS-outage,failed,3,
 1533,P1,E-NFS-provision,passed,2,97a4afd5
 2329,P1,E-NFS-native-3,passed,1,97a4afd5
 2332,P1,E-NFS-native-3,passed,1,97a4afd5
