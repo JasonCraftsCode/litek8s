@@ -119,9 +119,14 @@ a disposable loop could look like this.
 - For `Filesystem`, omit `local.fsType` or use `ext4`. Supply the exact
   lowercase filesystem UUID. The worker needs util-linux `wipefs` to
   inspect signatures. Failed probes, warnings, unknown data, competing
-  mounts and identity changes stop preparation. This path requires
-  SELinux to be disabled. On enforcing workers use the separate
+  mounts and identity changes stop preparation.
+- A Pod requesting an SELinux label needs an enforcing worker with
+  container policy installed. For ext4 the agent checks the mount context
+  and the root inode label on publication and recovery. Concurrent consumers
+  must share the same file label. The agent rejects recursive relabeling.
+  A `local-media` record takes precedence over the separate
   [preformatted registry](runtime-integrations.md#register-dedicated-filesystems).
+  Register each disk in only one place.
 - **First format writes the entire disk.** Only on a newly allocated,
   disposable, all-zero 16–256 MiB disk, choose a fresh UUID and explicitly
   set `format_blank` to `true`. Start with a writable claim. The agent

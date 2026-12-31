@@ -102,9 +102,15 @@ ext4 **existente** en un dispositivo de bucle desechable.
 - Para `Filesystem`, omite `local.fsType` o usa `ext4`. Indica el UUID exacto
   del sistema de archivos en minúsculas. El nodo necesita `wipefs` de
   util-linux para detectar firmas. Los errores, advertencias, datos desconocidos,
-  montajes ajenos y cambios de identidad detienen la preparación. Esta ruta
-  requiere SELinux desactivado. En nodos con SELinux en modo obligatorio usa
-  el [registro de discos preformateados](runtime-integrations.md#registro-de-sistemas-de-archivos-dedicados).
+  montajes ajenos y cambios de identidad detienen la preparación.
+- Un Pod que solicita una etiqueta SELinux requiere un nodo en modo
+  obligatorio con la política de contenedores instalada. Para ext4 el agente
+  comprueba el contexto del montaje y la etiqueta del inodo raíz al publicar
+  y al recuperar. Los consumidores simultáneos deben compartir la misma
+  etiqueta de archivo. El agente rechaza el reetiquetado recursivo.
+  Una entrada en `local-media` tiene prioridad sobre el
+  [registro de discos preformateados](runtime-integrations.md#registro-de-sistemas-de-archivos-dedicados).
+  Registra cada disco en un solo lugar.
 - **El primer formateo escribe todo el disco.** Solo en un disco nuevo,
   desechable, de 16 a 256 MiB y lleno de ceros, elige un UUID nuevo y activa
   explícitamente `format_blank` con `true`. Empieza con una solicitud con
