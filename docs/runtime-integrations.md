@@ -242,6 +242,75 @@ a record does not revoke a running mount.
   is unsupported on these devices. The agent applies writable `fsGroup`
   initialization once and retains a recovery record outside the filesystem.
 
+## Native iSCSI on Linux
+
+Use a rootful crun worker with Linux disk sequence numbers, the TCP
+initiator, udev by-path links, util-linux and open-iscsi
+(`iscsi-initiator-utils` on Fedora). Start iscsid and load `iscsi_tcp`.
+Reserve the complete target for this worker. Restrict access at the target
+and use an isolated, trusted network. The worker checks the portal, IQN,
+LUN and interface but cannot authenticate a server or fence another host.
+Never expose an untrusted filesystem to the host kernel.
+
+Prepare one manual open-iscsi node record for the exact IPv4 portal and
+IQN on the default TCP interface. Leave it logged out. Set
+`node.session.nr_sessions=1`, `node.session.initial_login_retry_max=1`,
+`node.conn[0].timeo.login_timeout=5` and
+`node.session.timeo.replacement_timeout=10`. Verify automatic LUN scanning
+and `node.session.auth.authmethod=None`. The agent checks the record,
+logs in on first use and logs out after the last Pod releases all LUNs.
+It leaves the node record to the administrator. Discovery, CHAP, custom
+initiators, multipath and automatic formatting are unsupported.
+
+For a static PV use `Retain`, `ReadWriteOnce` or `ReadOnlyMany`, matching
+claim and PV modes, and node affinity for the authorized worker. Use
+`spec.iscsi` on the PV or `spec.volumes[].iscsi` for an inline filesystem.
+Specify a numeric IPv4 `targetPortal` (port defaults to 3260), an `iqn.`
+name and a LUN from 0 to 255. Leave `fsType` empty or use `ext4` on
+a filesystem. Only existing, UUID-checked ext4 and ext2 filesystems
+mount through the ext4 driver. SELinux requires a compatible mount label
+for all consumers. The separate pre-attached RWOP procedure above still
+applies.
+
+As root, create `<node-dir>/iscsi` with mode 0700. Independently check
+the backing, capacity in bytes and filesystem UUID. Atomically install a
+root-owned mode 0600 file named `<iqn>-<lun>.json`. For example,
+`iqn.2026-01.example:disk-0.json` could contain
+
+```json
+{
+  "pv_uid": "06c980e9-4347-48cf-b79b-b59b5efea7a2",
+  "target": {"targetPortal": "192.0.2.1:3260", "iqn": "iqn.2026-01.example:disk", "lun": 0},
+  "mode": "Filesystem",
+  "bytes": 67108864,
+  "uuid": "11223344-5566-7788-99aa-bbccddeeff00"
+}
+```
+
+* For inline access replace `pv_uid` with `"namespace": "example"`.
+  This authorizes **every Pod in that namespace** to request the LUN.
+  Use a dedicated namespace and remove the grant before reusing its name.
+* To require read-only access, add `"readOnly": true` inside `target`
+  and request it on the inline source, PV or Pod PVC source.
+* For a raw PV use `"mode": "Block"`, omit `uuid` and `fsType` and
+  request `volumeDevices`. The agent never formats or mounts this LUN.
+  Binding and unused volume declarations do not trigger login.
+
+Keep the node directory across worker restarts. If a session disappears,
+its identity changes, or a crash interrupts login before the journal is
+durable, stop consumers and inspect the session, mounts and device users
+before manual recovery. The worker refuses to adopt an unknown session.
+Never log out by target name alone. Removing a grant does not revoke
+existing access. Wait for Pod cleanup and final logout before changing
+assignments or deleting node records.
+
+On a disposable Linux initiator with SELinux inactive, the privileged
+`bench/fixture-tests.sh iscsi` test takes `LITEK8S_ISCSI_GRANT` pointing to
+a read-only inline grant for namespace `iscsi-fixture`. Use a dedicated
+logged-out test target with a file `/litek8s-iscsi-fixture` containing
+`litek8s-iscsi-fixture` and a newline. The test checks repeated publication,
+two consumers, survivor readback and final logout in a private mount namespace.
+
 ## Native NFS on Linux
 
 Use crun or containerd on a rootful worker with kernel NFS support and

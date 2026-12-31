@@ -259,6 +259,80 @@ Borrar el registro no revoca un montaje activo.
   `fsGroup` una vez en montajes de escritura y conserva un registro de
   recuperación fuera del sistema de archivos.
 
+## iSCSI nativo en Linux
+
+Usa crun con privilegios de root, un kernel con números de secuencia de
+disco, iniciador TCP, enlaces por ruta de udev, util-linux y open-iscsi
+(`iscsi-initiator-utils` en Fedora). Inicia iscsid y carga `iscsi_tcp`.
+Reserva el destino completo para este nodo. Restringe el acceso en el
+destino y usa una red privada de confianza. El agente comprueba el portal,
+IQN, LUN e interfaz, pero no puede autenticar al servidor ni impedir
+que otro equipo escriba. Nunca expongas al kernel un sistema de archivos
+de origen desconocido.
+
+Prepara un único registro manual de open-iscsi para el portal IPv4 y el
+IQN exactos en la interfaz TCP predeterminada. Deja la sesión cerrada.
+Configura `node.session.nr_sessions=1`, `node.session.initial_login_retry_max=1`,
+`node.conn[0].timeo.login_timeout=5` y
+`node.session.timeo.replacement_timeout=10`. Verifica la detección
+automática de LUN y `node.session.auth.authmethod=None`. El agente valida
+el registro, inicia la sesión al usar el primer volumen y la cierra cuando
+el último Pod libera todos los LUN. El administrador conserva el registro.
+No se admiten el descubrimiento de destinos, CHAP, iniciadores personalizados,
+rutas múltiples ni el formateo automático.
+
+Para un PV estático usa `Retain`, `ReadWriteOnce` o `ReadOnlyMany`, el mismo
+modo en el PV y la solicitud y afinidad con el nodo autorizado. Usa
+`spec.iscsi` en el PV o `spec.volumes[].iscsi` para un sistema de archivos
+en línea. Indica una IPv4 numérica en `targetPortal` (puerto 3260 por
+omisión), un nombre `iqn.` y un LUN entre 0 y 255. Deja `fsType` vacío
+o usa `ext4` para sistemas de archivos. Solo se montan sistemas ext4 y
+ext2 existentes con UUID verificado mediante el controlador ext4. SELinux
+requiere una etiqueta de montaje compatible entre consumidores. Para RWOP
+con sesión previa sigue vigente el procedimiento anterior.
+
+Como root, crea `<node-dir>/iscsi` con modo 0700. Verifica por separado
+el medio, la capacidad en bytes y el UUID del sistema de archivos.
+Instala de forma atómica un archivo de root con modo 0600 llamado
+`<iqn>-<lun>.json`. Por ejemplo, `iqn.2026-01.example:disk-0.json`
+puede contener
+
+```json
+{
+  "pv_uid": "06c980e9-4347-48cf-b79b-b59b5efea7a2",
+  "target": {"targetPortal": "192.0.2.1:3260", "iqn": "iqn.2026-01.example:disk", "lun": 0},
+  "mode": "Filesystem",
+  "bytes": 67108864,
+  "uuid": "11223344-5566-7788-99aa-bbccddeeff00"
+}
+```
+
+* Para un volumen en línea sustituye `pv_uid` por `"namespace": "example"`.
+  Esto autoriza a **todos los Pods de ese espacio de nombres** a solicitar
+  el LUN. Dedica un espacio de nombres y retira el permiso antes de reutilizarlo.
+* Para exigir solo lectura, añade `"readOnly": true` dentro de `target`
+  y solicítalo en el origen en línea, el PV o la referencia a la PVC en el Pod.
+* Para un PV de bloques usa `"mode": "Block"`, omite `uuid` y `fsType`
+  y solicita `volumeDevices`. El agente nunca formatea ni monta este LUN.
+  La vinculación y los volúmenes declarados sin usar no inician sesiones.
+
+Conserva el directorio del nodo al reiniciar el agente. Si desaparece la
+sesión, cambia su identidad o se interrumpe el inicio antes de guardar el
+registro, detén los consumidores y revisa la sesión, los montajes y los
+usuarios de los dispositivos antes de recuperarlos manualmente. El agente
+rechaza sesiones desconocidas. Nunca cierres una sesión solo por el nombre
+del destino. Retirar el permiso no revoca el acceso existente. Espera la
+limpieza de los Pods y el cierre final antes de reasignar los LUN o borrar
+registros.
+
+En un iniciador Linux desechable con SELinux inactivo, la prueba privilegiada
+`bench/fixture-tests.sh iscsi` recibe en `LITEK8S_ISCSI_GRANT` la ruta de un
+permiso de solo lectura en línea para el espacio `iscsi-fixture`. Usa un
+destino de prueba dedicado sin sesión activa y un archivo
+`/litek8s-iscsi-fixture` que contenga `litek8s-iscsi-fixture` y un salto de
+línea. La prueba verifica la publicación repetida, dos consumidores, la
+lectura tras retirar uno y el cierre final en un espacio de montajes privado.
+
 ## NFS nativo en Linux
 
 Usa crun o containerd en un nodo con privilegios de root, soporte de NFS

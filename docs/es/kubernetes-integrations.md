@@ -379,6 +379,7 @@ La prueba utiliza un bloque PVC de una clase `WaitForFirstConsumer`. Verifica la
 ### Orígenes de volumen no admitidos
 
 Los nodos Linux pueden montar [exportaciones NFS registradas](runtime-integrations.md#nfs-nativo-en-linux).
+Los nodos Linux con crun también admiten [LUN iSCSI asignados](runtime-integrations.md#iscsi-nativo-en-linux).
 Los orígenes iSCSI o FlexVolume no admitidos bloquean la preparación del volumen
 con un error explícito. Las versiones anteriores podían escribir en
 almacenamiento local temporal. Antes de actualizar los Pods afectados,
