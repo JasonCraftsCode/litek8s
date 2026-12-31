@@ -168,3 +168,81 @@ fn kubelet_details_separate_running_from_assigned_and_skip_missing_samples() {
     );
     assert!(details("other", &summary, &Value::Null, "", "").is_empty());
 }
+
+#[tokio::test]
+async fn kubelet_tui_uses_selected_proxy_and_survives_partial_denial() -> Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+    let root = tempfile::tempdir()?;
+    let endpoint = Endpoint::unix(root.path().join("api.sock"));
+    let listener = UnixListener::bind(root.path().join("api.sock"))?;
+    let server = tokio::spawn(async move {
+        let mut paths = std::collections::BTreeSet::new();
+        for _ in 0..8 {
+            let (stream, _) = listener.accept().await?;
+            let mut io = BufReader::new(stream);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                ensure!(io.read_line(&mut headers).await? > 0);
+            }
+            let path = headers
+                .lines()
+                .next()
+                .unwrap()
+                .strip_prefix("GET ")
+                .unwrap()
+                .split(' ')
+                .next()
+                .unwrap();
+            let (status, body) = match path.split('?').next().unwrap() {
+                "/api/v1/nodes/n1" => (
+                    "200 OK",
+                    r#"{"kind":"Node","metadata":{"name":"n1","uid":"a"}}"#,
+                ),
+                "/api/v1/events" | "/api/v1/pods" => ("200 OK", r#"{"items":[]}"#),
+                "/api/v1/nodes/n1/proxy/stats/summary" => (
+                    "200 OK",
+                    r#"{"node":{"nodeName":"n1","memory":{"workingSetBytes":1048576}}}"#,
+                ),
+                "/api/v1/nodes/n1/proxy/runningpods/" => ("200 OK", r#"{"items":[{}]}"#),
+                "/api/v1/nodes/n1/proxy/metrics/cadvisor"
+                | "/api/v1/nodes/n1/proxy/metrics/probes" => ("403 Forbidden", "denied"),
+                "/api/v1/nodes/n1/proxy/logs/" => {
+                    ensure!(paths.len() == 7 && path.ends_with("?query=worker&tailLines=200"));
+                    ("200 OK", "ok\x1b[31m\n")
+                }
+                _ => anyhow::bail!("unexpected path {path}"),
+            };
+            ensure!(paths.insert(path.to_owned()));
+            io.write_all(
+                format!(
+                    "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await?;
+        }
+        anyhow::Ok(())
+    });
+    let obj = super::objects::ObjRef {
+        res: super::resources::builtins()
+            .into_iter()
+            .find(|r| r.kind == "Node")
+            .unwrap(),
+        ns: String::new(),
+        name: "n1".into(),
+    };
+    tokio::time::timeout(Duration::from_secs(6), async {
+        let lines = describe(&endpoint, &obj).await?.join("\n");
+        assert!(
+            lines.contains("n1") && lines.contains("1Mi") && lines.contains("Running Pods"),
+            "{lines}"
+        );
+        assert!(!lines.contains("Container RSS"));
+        let log = logs(&endpoint, "n1", "worker").await?;
+        assert!(log[0].contains("ok") && !log[0].contains('\x1b'));
+        server.await?
+    })
+    .await?
+}
