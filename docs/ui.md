@@ -858,7 +858,7 @@ what you see elsewhere:
 | changes (delete, edit, scale, shells, …) | allowed | read-only until `W` or `writableContexts` |
 | CPU and MEM columns | from `metrics.k8s.io` when served | the same: shown when the cluster has metrics-server, absent otherwise |
 | Observe (9): pod CPU/memory history, alerts, log search | the API server's built-in metrics, alerts and log store | not there: the view says the cluster is not litek8s (logs: `l` on a pod or workload) |
-| Home (1) with `--context`: node memory, CPU, disk | litek8s's node endpoints | Nodes' allocatable, `metrics.k8s.io` and the kubelets' stats when allowed ([Screens](#screens)) |
+| Home (1) with `--context`: node memory, CPU, disk | kubelet stats and litek8s breakdowns | Nodes' allocatable, `metrics.k8s.io` and the kubelets' stats when allowed ([Screens](#screens)) |
 | Docker views (3-6) | the cluster's Docker socket | whatever `--docker-host` points at, independent of the context |
 | the tree's Services → pods | from the Service Table's Selector column | the same (kubectl's wide column; older servers: read as objects) |
 
@@ -1150,6 +1150,21 @@ any of them. Variables are also passed to plugins as environment variables.
 `skin` colors go over the theme's (see [Look](#look)); `NO_COLOR` and
 `theme: mono` ignore them. `--mouse`
 selects rows with a click and scrolls with the wheel.
+
+### Node diagnostics
+
+In `:nodes`, press `d` to describe a node. The UI asks the current context's
+node proxy for running Pods, working set, filesystem use, container RSS and
+probe failures. Missing readings are omitted and the assigned Pod list
+remains available. Press `l` on a Node row and choose one service to read
+its last 200 lines. This requires `nodes/proxy` access and an enabled
+[journal query on the worker](observability.md#optional-linux-worker-interfaces).
+The UI never opens CRI or PodResources sockets.
+
+On a remote litek8s context, Home uses filesystem totals from
+`/stats/summary` every 30 seconds while visible. It keeps the native
+totals if a worker is unavailable or access is denied. Disk categories
+and detailed CPU and memory breakdowns still use worker reports.
 
 ### Kubernetes keys
 

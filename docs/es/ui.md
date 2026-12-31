@@ -872,7 +872,7 @@ propio de litek8s, y qué ves en otros lados:
 | cambios (delete, edit, scale, shells, …) | permitidos | solo lectura hasta `W` o `writableContexts` |
 | columnas CPU y MEM | de `metrics.k8s.io` cuando se sirve | lo mismo: se muestran cuando el cluster tiene metrics-server, si no, no aparecen |
 | Observe (9): historial de CPU/memoria de pods, alertas, búsqueda en logs | las métricas, alertas y el store de logs integrados del API server | no está: la vista dice que el cluster no es litek8s (logs: `l` sobre un pod o workload) |
-| Home (1) con `--context`: memoria, CPU y disco del nodo | los endpoints de nodo de litek8s | lo asignable de los Nodes, `metrics.k8s.io` y las estadísticas de los kubelets si se permiten ([Pantallas](#pantallas)) |
+| Home (1) con `--context`: memoria, CPU y disco del nodo | estadísticas de kubelet y desglose de litek8s | lo asignable de los Nodes, `metrics.k8s.io` y las estadísticas de los kubelets si se permiten ([Pantallas](#pantallas)) |
 | Vistas de Docker (3-6) | el socket de Docker del cluster | lo que sea a lo que apunte `--docker-host`, independientemente del contexto |
 | Services → pods en el árbol | de la columna Selector de la Table del Service | lo mismo (la columna wide de kubectl; servidores más viejos: se leen como objetos) |
 
@@ -1171,6 +1171,22 @@ pueden quedarse con cualquiera de ellas. Las variables también se pasan a los
 plugins como variables de entorno. Los colores de `skin` van sobre los del tema
 (ver [Aspecto](#aspecto)); `NO_COLOR` y `theme: mono` los ignoran. `--mouse`
 selecciona filas con un clic y desplaza con la rueda.
+
+### Diagnóstico de nodos
+
+En `:nodes`, abre la descripción con `d`. La UI consulta el proxy del nodo
+del contexto actual para mostrar los Pods en ejecución, la memoria activa,
+el uso del sistema de archivos, la memoria residente de los contenedores y
+los fallos de las sondas. Los datos ausentes se omiten y se conserva la
+lista de Pods asignados. Con `l`, elige un servicio para consultar sus últimas
+200 líneas. La consulta requiere acceso a `nodes/proxy` y que el agente
+permita leer el registro. Consulta [las interfaces del agente](observability.md#interfaces-opcionales-del-agente-linux).
+La UI no abre los sockets CRI ni PodResources.
+
+En un contexto remoto de litek8s, Home usa los totales de
+`/stats/summary` cada 30 segundos mientras está visible. Si el nodo no
+responde o deniega el acceso, conserva los totales de litek8s. Las
+categorías de disco, CPU y memoria siguen usando los informes del agente.
 
 ### Teclas de Kubernetes
 

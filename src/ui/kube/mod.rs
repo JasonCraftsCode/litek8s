@@ -18,6 +18,8 @@ pub mod forward;
 pub mod gitops;
 #[cfg(feature = "ui-client")]
 pub mod informer;
+#[cfg(feature = "ui-client")]
+mod node;
 #[cfg(any(feature = "ui-client", feature = "mcp"))]
 pub mod objects;
 #[cfg(any(feature = "ui-client", feature = "mcp"))]

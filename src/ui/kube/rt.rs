@@ -404,7 +404,11 @@ pub async fn effect(run: &mut crate::ui::terminal::Runtime, e: KEffect, terminal
         }
         KEffect::Describe { id, obj } => {
             let out = rt.pager(id);
-            rt.spawn(async move { out(ops::describe(&ep, &obj).await) });
+            rt.spawn(async move { out(super::node::describe(&ep, &obj).await) });
+        }
+        KEffect::NodeLogs { id, name, unit } => {
+            let out = rt.pager(id);
+            rt.spawn(async move { out(super::node::logs(&ep, &name, &unit).await) });
         }
         KEffect::Yaml { id, obj, managed } => {
             let out = rt.pager(id);

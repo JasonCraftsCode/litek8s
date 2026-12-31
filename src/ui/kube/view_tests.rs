@@ -1042,3 +1042,24 @@ fn argo_applications_tree_reloads_when_the_apps_change() {
     data(&mut app, "Degraded");
     assert!(app.kube.take_effects().iter().all(|e| !matches!(e, KEffect::Xray { .. })));
 }
+
+#[test]
+fn kubelet_service_logs_require_explicit_valid_unit() {
+    let mut app = app();
+    app.key(key(':'));
+    typing(&mut app, "nodes");
+    app.key(code(KeyCode::Enter));
+    tree_data(&mut app, None);
+    assert_eq!(top_table(&app).res.kind, "Node");
+    app.key(key('l'));
+    let Overlay::Input(i) = &app.kube.overlay else { panic!("missing unit prompt") };
+    assert_eq!(i.value, "litek8s-agent");
+    app.key(ctrl('u'));
+    typing(&mut app, "/etc/passwd");
+    assert!(kube_effects(app.key(code(KeyCode::Enter))).is_empty());
+    assert!(matches!(&app.kube.overlay, Overlay::Input(i) if i.error.is_some()));
+    app.key(ctrl('u'));
+    typing(&mut app, "worker");
+    let effects = kube_effects(app.key(code(KeyCode::Enter)));
+    assert!(matches!(&effects[..], [KEffect::NodeLogs { name, unit, .. }] if name == "n1" && unit == "worker"));
+}

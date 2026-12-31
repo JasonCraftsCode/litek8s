@@ -103,13 +103,22 @@ pub fn spawn(
             let every = pace.load(Ordering::Relaxed);
             // Walking the data directory is not free: every 30 s, and only
             // while its number is on screen.
-            let fresh = disk.as_ref().is_some_and(|(_, at, n)| *n == name && at.elapsed() < Duration::from_secs(30));
+            let fresh = if remote.is_some() {
+                disk_at.is_some_and(|at| at.elapsed() < Duration::from_secs(DISK_EVERY))
+            } else {
+                disk.as_ref().is_some_and(|(_, at, n)| *n == name && at.elapsed() < Duration::from_secs(DISK_EVERY))
+            };
             if every == VISIBLE && !fresh {
                 // The node's own account (by category) when its API server
                 // gives one; else a walk of the data directory.
                 let node = match (&remote, &state) {
                     (Some(ep), _) => {
                         node_disks = all_nodes(ep, crate::kube::server::DISK_PATH, 40).await;
+                        if !disk_refused && let Some((reports, _)) = node_disks.as_mut() {
+                            disk_refused = tokio::time::timeout(Duration::from_secs(6), refresh_filesystems(ep, reports))
+                                .await.unwrap_or(false);
+                        }
+                        disk_at = Some(Instant::now());
                         None
                     }
                     (None, Some(st)) => local_disk(st).await,
@@ -280,6 +289,46 @@ async fn sample_generic(ep: &super::client::Endpoint, g: &mut super::generic::Cl
         }
     }
     g.disk = if any { Source::Served } else { Source::Missing("kubelet stats unavailable".into()) };
+}
+
+/// Prefer kubelet filesystem totals while retaining native category sizes.
+/// Keep the native totals on an older worker or when node proxy reads are denied.
+async fn refresh_filesystems(ep: &super::client::Endpoint, reports: &mut [crate::dev::disk::NodeDisk]) -> bool {
+    use futures_util::{stream, StreamExt};
+    let asks = reports.iter().enumerate().map(|(i, d)| {
+        let path = format!("/api/v1/nodes/{}/proxy/stats/summary", super::client::enc(&d.node));
+        async move { (i, get(ep, &path, 5).await) }
+    }).collect::<Vec<_>>();
+    let mut reads = stream::iter(asks).buffer_unordered(8);
+    let mut denied = false;
+    while let Some((i, reply)) = reads.next().await {
+        match reply {
+            Ok((200, summary)) => apply_filesystem(&mut reports[i], &summary),
+            Ok((403, _)) => denied = true,
+            _ => {}
+        }
+    }
+    denied
+}
+
+fn apply_filesystem(report: &mut crate::dev::disk::NodeDisk, summary: &serde_json::Value) {
+    if summary["node"]["nodeName"] == report.node
+        && let Some((used, size)) = super::generic::summary_fs(summary)
+        && used <= size
+    {
+        (report.fs_used, report.fs_size) = (used, size);
+    }
+}
+
+#[test]
+fn kubelet_filesystem_preserves_native_accounting() {
+    let mut d = crate::dev::disk::NodeDisk { node: "one".into(), logs: 20, fs_size: 50, ..Default::default() };
+    for (name, used) in [("other", 40), ("one", 101), ("one", 32)] {
+        let summary = serde_json::json!({"node":{"nodeName":name,"fs":{"capacityBytes":100,"usedBytes":used}}});
+        apply_filesystem(&mut d, &summary);
+        assert_eq!((d.fs_used,d.fs_size), if used == 32 { (32,100) } else { (0,50) });
+        assert_eq!(d.logs, 20);
+    }
 }
 
 /// Nodes' reports, and the nodes that gave none (with why).

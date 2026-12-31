@@ -80,6 +80,7 @@ pub enum KEffect {
     Discover,
     LoadContexts,
     Describe { id: u64, obj: ObjRef },
+    NodeLogs { id: u64, name: String, unit: String },
     Yaml { id: u64, obj: ObjRef, managed: bool },
     /// A secret with its data decoded.
     Decode { id: u64, obj: ObjRef },
@@ -541,6 +542,7 @@ pub struct Confirm {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum InputKind {
+    NodeLogs(String),
     Scale(ObjRef),
     PortForward(ObjRef),
 }
@@ -1771,6 +1773,14 @@ impl KubeUi {
             KeyCode::Enter => {
                 let v = i.value.trim().to_string();
                 match &i.kind {
+                    InputKind::NodeLogs(name) => {
+                        if crate::kube::agent::protocol::log_query(&format!("query={}", crate::ui::client::enc(&v))).is_some() {
+                            let id = self.id();
+                            self.push(View::Pager(Pager::new(id, format!("{name} · {v} · last 200 lines"), PagerKind::Text)));
+                            return vec![k(KEffect::NodeLogs { id, name: name.clone(), unit: v })];
+                        }
+                        i.error = Some("Enter one service name without a path".into());
+                    }
                     InputKind::Scale(obj) => match v.parse::<i64>() {
                         Ok(n) if (0..=10_000).contains(&n) => return vec![k(KEffect::Scale { obj: obj.clone(), replicas: n })],
                         _ => i.error = Some("replicas: a number from 0 to 10000".into()),
@@ -1992,6 +2002,7 @@ impl KubeUi {
                 v.push(act("F", "port-forward", KeyCode::Char('F'), N));
             }
             "Node" => {
+                v.push(act("l", "node service logs", KeyCode::Char('l'), N));
                 v.push(act("c", "cordon", KeyCode::Char('c'), N));
                 v.push(act("u", "uncordon", KeyCode::Char('u'), N));
                 v.push(act("r", "drain", KeyCode::Char('r'), N));
@@ -2244,6 +2255,12 @@ impl KubeUi {
             }
             (KeyCode::Char('u'), false, "Namespace") => {
                 self.use_namespace(Some(obj.name));
+                Vec::new()
+            }
+            (KeyCode::Char('l'), false, "Node") if obj.res.group.is_empty() && obj.res.plural == "nodes" => {
+                let unit = if self.litek8s.get(&self.context) == Some(&true) { "litek8s-agent" } else { "kubelet" };
+                self.overlay = Overlay::Input(Input { prompt: format!("service on {}", obj.name), value: unit.into(),
+                    hint: "last 200 journal lines · requires node log queries".into(), kind: InputKind::NodeLogs(obj.name), error: None });
                 Vec::new()
             }
             (KeyCode::Char('c'), false, "Node") | (KeyCode::Char('u'), false, "Node") => {
