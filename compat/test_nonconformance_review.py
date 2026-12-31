@@ -80,7 +80,9 @@ class RegressionReview(unittest.TestCase):
         self.assertEqual({r["id"] for r in local}, raw | blank | {2585})
         self.assertEqual(sum(r["priority"] == "P0" for r in local), 34)
         self.assertEqual({r["id"] for r in local if r["assessed"] == "failed"}, set(range(2609, 2616)))
-        self.assertEqual({r["review_state"] for r in local}, {"active"})
+        credited = {r["id"] for r in local if r["review_state"] == "credited"}
+        self.assertEqual({r["id"] for r in local if r["review_state"] == "active"},
+                         (raw | blank | {2585}) - credited)
         fixtures = {int(r["id"]): review.catalog.selection_fixture(r)
                     for r in review.read("catalog") if int(r["id"]) in raw | blank | {2585}}
         self.assertEqual({i for i, f in fixtures.items() if f == "local-raw-restart"}, {2013, 2014, 2015})
@@ -95,7 +97,8 @@ class RegressionReview(unittest.TestCase):
         self.assertEqual({str(r["id"]) for r in nfs if r["review_state"] == "active"}, set(active) - {"1011"} - {str(r["id"]) for r in local})
         self.assertEqual({r["id"] for r in nfs if r["assessed"] == "failed"}, {1073, 1074, 1533})
         self.assertTrue({"2328", "2391", "2577"}.isdisjoint(confirmed))
-        self.assertTrue({str(i) for i in range(2609, 2616)} <= active.keys())
+        self.assertEqual({i for i in range(2609, 2616) if str(i) in active},
+                         set(range(2609, 2616)) - credited)
         self.assertEqual(set(active.values()), {"active"})
         self.assertTrue(confirmed.keys().isdisjoint(active))
         self.assertEqual(active | confirmed, export("all"))
@@ -136,6 +139,51 @@ class RegressionReview(unittest.TestCase):
                 self.assertEqual(row["state"], row["prior_scope"])
                 self.assertFalse(row["pass_revision"])
                 self.assertTrue(row["evidence"] and row["reason"] and row["reopen"])
+
+    def test_local_media_credit_requires_a_clean_live_attempt(self):
+        rows = review.review()
+        local = {r["id"]: r for r in review.revisit(review.read("revisit"), rows)
+                 if r["area"] == "Local volumes"}
+        cases = review.read("local-media")
+        self.assertEqual(len(cases), 45)
+        self.assertEqual({int(c["id"]) for c in cases if c["outcome"] == "failed"},
+                         {2013, 2014, 2033, 2044, 2045})
+        self.assertEqual({int(c["id"]) for c in cases if c["outcome"] == "unrun"}, {2585})
+        self.assertEqual(sum(c["outcome"] == "passed" for c in cases), 39)
+        self.assertEqual({int(c["id"]) for c in cases}, set(local))
+        catalog = review.read("catalog")
+        attempts = review.read("local-media-attempts")
+        for a in attempts:
+            i = int(a["id"])
+            self.assertIn(i, local)
+            self.assertIn(a["outcome"], {"passed", "failed", "repeat", "skipped", "interrupted", "unverified"})
+            self.assertEqual(a["phase"], catalog[i]["phase"])
+            self.assertRegex(a["build_sha256"], r"^[0-9a-f]{64}$")
+            if a["outcome"] == "interrupted":
+                self.assertFalse(a["driver"] or a["checker"] or a["junit_sha256"])
+            else:
+                self.assertRegex(a["junit_sha256"], r"^[0-9a-f]{64}$")
+            if a["outcome"] in ("passed", "repeat"):
+                self.assertEqual((a["driver"], a["checker"]), ("0", "0"))
+                self.assertGreater(float(a["seconds"]), 0)
+        for c in cases:
+            i = int(c["id"])
+            records = [a for a in attempts if a["id"] == c["id"]]
+            outcomes = [a["outcome"] for a in records]
+            self.assertEqual(int(c["attempts"]), len(records))
+            expected = next((state for state in ("passed", "failed", "unverified", "interrupted", "skipped")
+                             if state in outcomes), "unrun")
+            self.assertEqual(c["outcome"], expected)
+            self.assertEqual(c["priority"], local[i]["priority"])
+            self.assertEqual(c["pass_revision"], local[i]["pass_revision"])
+            self.assertEqual(c["fixture"], "E-" + (review.catalog.selection_fixture(catalog[i]) or "local-growth"))
+            self.assertEqual([a["revision"] for a in records if a["outcome"] == "passed"],
+                             [c["pass_revision"]] if expected == "passed" else [])
+            self.assertEqual(local[i]["review_state"], "credited" if expected == "passed" else "active")
+            if expected == "passed":
+                self.assertEqual(local[i]["pass_config"], c["fixture"])
+        self.assertEqual([a["outcome"] for a in attempts if a["id"] == "2027"][:2],
+                         ["failed", "passed"])
 
     def test_native_nfs_replays_preserve_scope_and_distinct_attempts(self):
         rows = review.review()
@@ -601,14 +649,15 @@ class RegressionReview(unittest.TestCase):
 
     def test_block_expansion_is_distinct_from_device_publication(self):
         rows = review.review()
-        for i in (1250, 1362, 2585, 2609):
+        for i in (1250, 1362, 2585):
             self.assertEqual(rows[i]["state"], "capability")
             self.assertGreater(rows[i]["ci_passed"], 0)
         self.assertEqual(rows[1362]["assessed"], "failed")
         for i in (1361, 1367, 1372, 2064, 2065):
             self.assertIn(rows[i]["state"], ("open", "candidate"))
         for i in (2025, 2026):
-            self.assertEqual(rows[i]["state"], "capability")
+            self.assertEqual(rows[i]["state"], "candidate")
+            self.assertEqual(rows[i]["pass_config"], "E-local-raw")
             self.assertIn("Bound", rows[i]["reason"])
             self.assertIn("spec.volumeName", rows[i]["reason"])
             self.assertIn("framework/pv/pv.go", rows[i]["evidence"])
