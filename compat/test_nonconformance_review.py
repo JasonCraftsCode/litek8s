@@ -186,6 +186,21 @@ class RegressionReview(unittest.TestCase):
             if i in (1955, 1957):
                 self.assertEqual(records[0]["outcome"], "failed")
 
+    def test_native_iscsi_plan_matches_first_pass_fixtures(self):
+        specs = Path(__file__).resolve().parents[1] / "docs" / "specs"
+        with (specs / "13a-iscsi-plan-v1.37.3.csv").open(newline="") as source:
+            plan = list(csv.DictReader(source))
+        with (specs / "13a-iscsi-fixtures-v1.37.3.csv").open(newline="") as source:
+            fixtures = list(csv.DictReader(source))
+        self.assertCountEqual([f["config"] for f in fixtures], [r["config"] for r in plan])
+        credited = [r for r in review.review() if r["pass_config"].startswith("E-native-iscsi-")]
+        self.assertEqual(len(credited), 61)
+        self.assertEqual(review.filter_plan(plan, credited, "candidate"), plan)
+        self.assertCountEqual([(int(i), r["config"]) for r in plan for i in r["ids"].split(",")],
+                              [(r["id"], r["pass_config"]) for r in credited])
+        self.assertEqual([f["config"] for f in fixtures if f["base"] == "E-CRI"],
+                         ["E-native-iscsi-disruption"])
+
     def test_local_media_credit_requires_a_clean_live_attempt(self):
         rows = review.review()
         local = {r["id"]: r for r in review.revisit(review.read("revisit"), rows)
