@@ -95,3 +95,23 @@ pub(super) async fn bind(path: PathBuf) -> Result<(Bound, UnixListener)> {
     guard._lock.sync_all()?;
     Ok((guard, listener))
 }
+
+#[tokio::test]
+async fn node_rpc_restart_reclaims_only_an_owned_dead_listener() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let dir = root.path().canonicalize()?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    let path = dir.join("restart.sock");
+    let listener = UnixListener::bind(&path)?;
+    let record = dir.join(".restart.sock.owner");
+    fs::write(&record, identity(&fs::symlink_metadata(&path)?))?;
+    fs::set_permissions(&record, fs::Permissions::from_mode(0o600))?;
+    assert!(bind(path.clone()).await.is_err());
+    drop(listener);
+    let (guard, listener) = bind(path.clone()).await?;
+    assert!(path.exists());
+    drop(listener);
+    drop(guard);
+    assert!(!path.exists());
+    Ok(())
+}

@@ -1238,6 +1238,17 @@ mod tests {
                 .is_empty()
         );
         assert!(result.cdi_devices(&json!({})).is_empty());
+        let request = |name: &str| json!({"resources": {"claims": [{"name":"gpu","request":name}]}});
+        assert!(result.resources(&request("other")).is_empty());
+        let reported = result.resources(&request("selected"));
+        assert_eq!(reported.len(), 1);
+        assert_eq!(reported[0].claim_namespace, "default");
+        assert_eq!(reported[0].claim_name, "claim");
+        let device = &reported[0].claim_resources[0];
+        assert_eq!(device.driver_name, "gpu.example.com");
+        assert_eq!(device.pool_name, "node");
+        assert_eq!(device.device_name, "gpu-0");
+        assert_eq!(device.cdi_devices[0].name, "gpu.example.com/gpu=gpu-0");
         restarted
             .prepare("pod-b", vec![context("also-gpu")])
             .await

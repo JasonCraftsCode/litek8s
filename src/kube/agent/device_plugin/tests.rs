@@ -970,7 +970,11 @@ async fn device_plugin_allocate_waits_past_the_registration_deadline() -> Result
     f.register("v1beta1", RESOURCE, "sample.sock").await?;
     wait_resources(&reg, 2, 2).await;
     let started = std::time::Instant::now();
+    assert_eq!(reg.manager.allocatable_devices()[RESOURCE], ["a", "b"]);
     let spec = prepare(&reg, "pod", "app", &[]).await?;
+    assert_eq!(reg.manager.assigned_devices("pod", "app")[RESOURCE], ["b"]);
+    assert!(reg.manager.assigned_devices("other", "app").is_empty());
+    assert!(reg.manager.assigned_devices("pod", "other").is_empty());
     assert!(started.elapsed() >= Duration::from_secs(10));
     assert_eq!(spec.env, ["DEVICE_ID=b"]);
     assert_eq!(plugin.calls.starts.load(Ordering::Relaxed), 1);
