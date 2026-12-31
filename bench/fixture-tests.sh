@@ -27,6 +27,13 @@ case ${1:-} in
             kube::agent::local_media::tests::online_growth
         )
         ;;
+    iscsi)
+        [[ $(uname -s) == Linux ]] || { echo "iSCSI tests require Linux" >&2; exit 1; }
+        : "${LITEK8S_ISCSI_GRANT:?Set the disposable filesystem registration path}"
+        if ((EUID != 0)); then runner=(sudo -n); fi
+        runner+=(unshare --mount --propagation private env "LITEK8S_ISCSI_GRANT=$LITEK8S_ISCSI_GRANT")
+        tests=(kube::agent::iscsi::native_iscsi_publication_lifecycle)
+        ;;
     nfs)
         [[ $(uname -s) == Linux ]] || { echo "NFS tests require Linux" >&2; exit 1; }
         : "${LITEK8S_NFS_SERVER:?Set the disposable server IPv4 address}"
@@ -45,7 +52,7 @@ case ${1:-} in
             kube::etcd::migration::tests::rewrite_reports_an_oversized_event_pair_without_changing_either_row
         )
         ;;
-    *) echo "usage: $0 mounts|local-media|nfs|etcd" >&2; exit 2 ;;
+    *) echo "usage: $0 mounts|local-media|iscsi|nfs|etcd" >&2; exit 2 ;;
 esac
 
 # Pass --cfg to this test crate only, without rebuilding its dependencies.

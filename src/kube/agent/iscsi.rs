@@ -296,3 +296,74 @@ mod tests {
         Ok(())
     }
 }
+
+// Only run on a dedicated initiator with a pre-provisioned test LUN.
+#[cfg(all(test, litek8s_fixture = "iscsi"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_iscsi_publication_lifecycle() -> Result<()> {
+    let path = PathBuf::from(std::env::var("LITEK8S_ISCSI_GRANT")?);
+    registered::trusted(&path, false)?;
+    let grant: Grant = serde_json::from_slice(&fs::read(&path)?)?;
+    let target = IscsiTarget::source(&serde_json::to_value(&grant.target)?, false)
+        .context("invalid fixture target")?;
+    grant.authorize(&target, None, "iscsi-fixture", false, true)?;
+    let root = tempfile::tempdir()?.keep();
+    eprintln!("iSCSI test state {}", root.display());
+    let dir = root.join("iscsi");
+    fs::create_dir(&dir)?;
+    fs::write(
+        dir.join(format!("{}-{}.json", target.iqn, target.lun)),
+        serde_json::to_vec(&grant)?,
+    )?;
+    let (_stop, cancel) = watch::channel(false);
+    let ep = session::Endpoint::from(&target);
+    let sys = Path::new("/sys");
+    ensure!(ep.current(sys)?.is_none(), "test requires an idle target");
+    let publish = |uid: &str| {
+        let req = Request {
+            pod: root.join("pods").join(uid),
+            name: "data".into(),
+            namespace: "iscsi-fixture".into(),
+            claim: None,
+            target: IscsiTarget {
+                read_only: true,
+                ..target.clone()
+            },
+            block: false,
+            group: None,
+            context: None,
+            cancel: cancel.clone(),
+        };
+        tokio::task::spawn_blocking(move || {
+            let guard = reserve(&req.pod)?;
+            let Prepared::Media { publication, .. } = req.publish(guard)? else {
+                anyhow::bail!("expected filesystem")
+            };
+            publication.verify(publication.identity().0)?;
+            ensure!(publication.read_only(), "expected read-only mount");
+            Ok::<_, anyhow::Error>(publication.target)
+        })
+    };
+    let remove = |uid: &str| {
+        let pod = root.join("pods").join(uid);
+        tokio::task::spawn_blocking(move || super::remove_pod_dir(&pod, false, true))
+    };
+    let first = publish("one").await??;
+    let session = ep.current(sys)?.context("missing session")?;
+    assert_eq!(publish("one").await??, first);
+    let second = publish("two").await??;
+    assert_eq!(
+        fs::read(first.join("litek8s-iscsi-fixture"))?,
+        b"litek8s-iscsi-fixture\n"
+    );
+    remove("one").await??;
+    assert_eq!(ep.current(sys)?, Some(session));
+    assert_eq!(
+        fs::read(second.join("litek8s-iscsi-fixture"))?,
+        b"litek8s-iscsi-fixture\n"
+    );
+    remove("two").await??;
+    assert!(ep.current(sys)?.is_none());
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

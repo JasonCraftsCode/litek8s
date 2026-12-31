@@ -49,7 +49,7 @@ impl Endpoint {
         hex::encode(Sha256::digest(format!("{} {}", self.portal, self.iqn)))
     }
 
-    fn current(&self, sys: &Path) -> Result<Option<Identity>> {
+    pub(super) fn current(&self, sys: &Path) -> Result<Option<Identity>> {
         let mut found = None;
         for entry in sys
             .join("class/iscsi_session")
