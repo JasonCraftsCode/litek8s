@@ -7647,9 +7647,11 @@ Se conservan las solicitudes anteriores en estado Pending y los resultados
 de SELinux con dispositivos ya conectados de 1997–2000. Ninguno de los
 61 casos tenía un éxito local previo ni un fallo P0. Las 159 observaciones
 de CI por caso carecían de resultado específico. El [registro de casos](../../../compat/nonconformance-iscsi-v1.37.3.csv)
-y los [69 intentos](../../../compat/nonconformance-iscsi-attempts-v1.37.3.csv)
-distinguen 61 primeros éxitos, cuatro repeticiones, dos fallos y dos
-resultados sin verificar. No hubo omisiones ni casos sin ejecutar.
+conserva la revisión del primer éxito en ambas plataformas. El
+[registro de intentos](../../../compat/nonconformance-iscsi-attempts-v1.37.3.csv)
+comienza con 69 resultados de arm64. Hubo 61 primeros éxitos, cuatro
+repeticiones, dos fallos y dos resultados sin verificar. No hubo omisiones
+ni casos sin ejecutar.
 
 | Paso | Casos | Ejecución |
 | --- | ---: | --- |
@@ -7688,8 +7690,8 @@ skeleton.
   las opciones nosuid y nodev del nodo. Usa crun si son necesarias.
 
 Estos resultados de Linux arm64 proceden de redes privadas QEMU/HVF en
-el Mac. No se pudo acceder al intérprete de órdenes del equipo Fedora
-vinculado. Repite las pruebas en KVM amd64 antes de acreditar esa plataforma.
+el Mac. Durante esta ejecución se denegó el acceso SSH directo del Mac
+al equipo Fedora vinculado.
 Cada uno de los cuatro clústeres Fedora tenía tres invitados de 1 vCPU,
 512 MiB y discos de sistema y datos de 8 GiB cada uno. Se verificaron el
 ejecutable en uso y el shim. El destino privilegiado original
@@ -7725,6 +7727,68 @@ con dependencias fijadas y de JUnit. Los informes privados, trazas, controles
 y registros de limpieza están en `target/spec13a/iscsi-tvppfpaq`. El SHA-256
 del manifiesto de 306 archivos es
 `8b556d831cb4bb113906f0fb8b267ce160706c1c064b449266cbddb3548787e7`.
+
+#### Repetición en KVM con Linux amd64
+
+Los 61 casos volvieron a pasar en el equipo Fedora vinculado. **Cero
+éxitos nuevos.** La exportación del Mac coincidió con las 3997 entradas
+Git de `bb1442904276d4ca77d508a47a380ebbf2b99ff0`. Fedora verificó los
+3981 archivos regulares antes y después de las pruebas. La compilación
+musl de depuración con dependencias fijadas superó 12 pruebas de Linux.
+Se usaron cuatro clústeres Fedora 45 aislados con SELinux en modo
+obligatorio, tres nodos de 1 vCPU y 512 MiB por clúster y discos de
+sistema y datos de 8 GiB. Las VM Ubuntu nuevas ejecutaron el binario
+original v1.37.3 con semilla 137003 y un proceso. Los 14 lotes limpios
+registraron DryRun=false y códigos de salida cero del ejecutor, el
+verificador y la limpieza. Los casos sumaron 2868,6 segundos en JUnit.
+
+* crun 1.29.1 ejecutó 59 casos. Tras ocho reinicios del agente, el PID
+  pasó de 1346 a 9491. El PID de la API siguió siendo 1365. Los casos
+  1970 y 2011 produjeron FailedMount. Ni 1971 ni 2012 iniciaron sesión.
+* En 1939 y 1978, crictl 1.37.0 detuvo el contenedor con tiempo de espera
+  cero en containerd 2.4.3 y runc 1.6.1. Cada contenedor se reinició en el
+  mismo Pod. Se conservaron los montajes principales 2147484930 y
+  2147485643. Los montajes subPath desaparecieron y volvieron con los
+  identificadores 2147485378 y 2147486091 en lugar de 2147485046 y
+  2147485759, respectivamente.
+* Se observaron 61 permisos, 66 sesiones, 62 raíces con etiquetas MCS y
+  nosuid,nodev, 42 identificadores de montaje subPath y nueve enlaces
+  de bloques de Pods. El LUN ext2 original en `/dev/sda` (8:0) tenía
+  247808 sectores y UUID `4ce683c3-87a9-4823-a426-858283837a47`. El caso
+  1972 escribió ocho sectores en la sesión 3 y leyó 32 sectores más en
+  la sesión 4. Los casos 1965 y 1967 compartieron dispositivos de bloques.
+  No se montó ningún LUN de bloques.
+
+Un lote anterior de 19 casos en línea pasó las pruebas originales, pero
+falló la limpieza. Tras un error de desmontaje por recurso ocupado se
+perdió la conexión. Un administrador comprobó la propiedad y la ausencia
+de usuarios del dispositivo antes de cerrar la sesión 22. El agente
+borró su registro. Los 19 casos pasaron en lotes menores con limpieza
+completa, incluido 1941 por separado. La traza no permite atribuir el
+fallo a un caso concreto. Tampoco se acreditaron cuatro observaciones
+interrumpidas del piloto ni un fallo de arranque por SSH. Después, la
+revisión `4c5682a8` separó el cierre de una sesión propia fallida de la
+comprobación de conexión activa necesaria para publicar el volumen.
+
+Los informes privados de Fedora están en `/var/tmp/lk-iscsi.HRkXlO9Z/evidence`.
+El manifiesto de la exportación del Mac y el CSV de repeticiones limpias
+están en `target/spec13a/iscsi-kvm-bb144290`. Se eliminaron los invitados,
+discos, túneles, credenciales, permisos, registros de nodo, destinos y
+sesiones de la ejecución.
+
+| Componente Linux amd64 | SHA-256 |
+| --- | --- |
+| Paquete Git | `44e1b3e66bb4128390775ae0fd9fb961351f407dd4954222c554ba37b97d3779` |
+| Fedora Cloud 45-1.4 | `50bdc5e70f6a24f540932d15411c1c6ae9fcfa40fb990d876d83c5cc823b2ad0` |
+| Ubuntu 24.04 | `04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94` |
+| Archivo de pruebas v1.37.3 | `57a065c5e43fb40a7cc8976290dee761b5563921f5b6641fe774814d28ba9b33` |
+| kubectl | `9a1b55af2795b25dd288dbef62387db9b5530087ab918d28c6ad067f2e3cb07c` |
+| Destino con crun | `22e25030a78ba4add73bc84b42fa3ec547b172f3e5ef1b038a0ecb9a728cb9b7` |
+| Destino con containerd | `618c8a744485351dd18e3394b62dc2e7d1dfe3d974a5015e15bb606c811725d8` |
+| Ejecutable | `6e357b2adee375921c80199a383534f95856f091ed711372fe7e46ebddc1fe5a` |
+| Shim | `e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4` |
+| CSV de repeticiones limpias | `306374f644c1ad68ded59bc8bc7ad9a6f4602d3a582f22027bf960f5ce5ce214` |
+| Manifiesto de 862 archivos | `32680479d970ff854310b1cd952cc466c70150f66e37a90210abfde84b39819b` |
 
 ### Diagnóstico de crun nativo y recuperación de subPath local
 

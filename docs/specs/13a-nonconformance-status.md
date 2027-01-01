@@ -7137,10 +7137,10 @@ On 2026-12-31 all **61 original cases passed, including all 39 P0 cases**.
 The earlier Pending claims and the separate pre-attached SELinux results
 for 1997–2000 remain in the record. None of the 61 had a previous live
 pass or P0 failure. All 159 CI observations per case were unspecified.
-The [case ledger](../../compat/nonconformance-iscsi-v1.37.3.csv) and
-[69 attempts](../../compat/nonconformance-iscsi-attempts-v1.37.3.csv)
-distinguish 61 first passes, four repeats, two failures and two unverified
-results. Nothing was skipped or left unrun.
+The [case ledger](../../compat/nonconformance-iscsi-v1.37.3.csv) preserves
+first-pass revisions across platforms. The [attempt log](../../compat/nonconformance-iscsi-attempts-v1.37.3.csv)
+starts with 69 arm64 results. They include 61 first passes, four repeats,
+two failures and two unverified results. Nothing was skipped or left unrun.
 
 | Step | Cases | What ran |
 | --- | ---: | --- |
@@ -7176,8 +7176,8 @@ eight restarts to 29277. Other runs used skeleton.
   nosuid and nodev flags. Use direct crun when these are required.
 
 These Linux arm64 results used private QEMU/HVF networks on the Mac.
-The linked Fedora host did not provide shell access. Repeat on amd64 KVM
-before claiming that platform. Each of four Fedora clusters had three
+Direct SSH from the Mac to the Fedora host was denied during this run.
+Each of four Fedora clusters had three
 1-vCPU, 512 MiB guests with 8 GiB OS and data disks. Verified the running
 executable and shim. The stock privileged volume/iscsi:2.7 target supplied
 a 126877696-byte ext2 LUN behind loopback-only access. Checked its LIO
@@ -7208,6 +7208,61 @@ The attempt ledger records the locked musl debug binary and JUnit digests.
 Private reports, publication traces, controls and teardown logs are under
 `target/spec13a/iscsi-tvppfpaq`. The 306-file checksum manifest hashes to
 `8b556d831cb4bb113906f0fb8b267ce160706c1c064b449266cbddb3548787e7`.
+
+#### Linux amd64 KVM repeat
+
+All 61 cases passed again on the linked Fedora host. **Zero new credits.**
+The Mac export matched all 3,997 Git entries at
+`bb1442904276d4ca77d508a47a380ebbf2b99ff0`. Fedora verified all 3,981
+regular files before and after testing. The locked musl debug build
+passed 12 focused Linux tests. Four isolated Fedora 45 clusters used
+enforcing SELinux, three 1-vCPU, 512 MiB nodes each and 8 GiB OS and data
+disks. Fresh Ubuntu drivers ran the unmodified v1.37.3 binary with seed
+137003 and one process. All 14 clean batches had DryRun=false and zero
+driver, checker and cleanup exits. JUnit case time totalled 2,868.6 seconds.
+
+* crun 1.29.1 ran 59 cases. Eight worker restarts changed PID 1346 to
+  9491 while API PID 1365 stayed fixed. Cases 1970 and 2011 produced
+  FailedMount. Neither 1971 nor 2012 logged in.
+* In 1939 and 1978, crictl 1.37.0 stopped the container with timeout zero
+  on containerd 2.4.3 and runc 1.6.1. Each container restarted in the
+  same Pod. Root mount IDs 2147484930 and 2147485643 persisted. The
+  subPath mounts disappeared and returned with IDs 2147485378 and
+  2147486091, replacing 2147485046 and 2147485759 respectively.
+* Observed 61 grants, 66 sessions, 62 filesystem roots with MCS labels
+  and nosuid,nodev, 42 subPath mount IDs and nine raw Pod links. The stock
+  ext2 LUN on `/dev/sda` (8:0) had 247808 sectors and UUID
+  `4ce683c3-87a9-4823-a426-858283837a47`. Case 1972 wrote eight sectors
+  in session 3 and read 32 additional sectors in session 4. Cases 1965
+  and 1967 shared raw devices. No raw LUN was mounted.
+
+An earlier 19-case inline batch passed upstream but failed cleanup. A busy
+unmount preceded transport loss. An administrator verified ownership and
+absence of device users before logging out session 22. The worker then
+cleared its journal. All 19 ran cleanly in smaller batches, including 1941
+alone. The trace cannot attribute the failure to a specific case. Four
+interrupted pilot observations and an SSH bootstrap failure also earned
+no credit. Revision `4c5682a8` subsequently separated logout of an owned
+failed session from the live transport check required for publication.
+
+The private Fedora reports are in `/var/tmp/lk-iscsi.HRkXlO9Z/evidence`.
+The Mac export manifest and clean repeat CSV are under
+`target/spec13a/iscsi-kvm-bb144290`. The run removed its guests, disks,
+tunnels, credentials, grants, node records, targets and sessions.
+
+| Linux amd64 artifact | SHA-256 |
+| --- | --- |
+| Git archive | `44e1b3e66bb4128390775ae0fd9fb961351f407dd4954222c554ba37b97d3779` |
+| Fedora Cloud 45-1.4 | `50bdc5e70f6a24f540932d15411c1c6ae9fcfa40fb990d876d83c5cc823b2ad0` |
+| Ubuntu 24.04 | `04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94` |
+| v1.37.3 test archive | `57a065c5e43fb40a7cc8976290dee761b5563921f5b6641fe774814d28ba9b33` |
+| kubectl | `9a1b55af2795b25dd288dbef62387db9b5530087ab918d28c6ad067f2e3cb07c` |
+| Target on crun | `22e25030a78ba4add73bc84b42fa3ec547b172f3e5ef1b038a0ecb9a728cb9b7` |
+| Target on containerd | `618c8a744485351dd18e3394b62dc2e7d1dfe3d974a5015e15bb606c811725d8` |
+| Executable | `6e357b2adee375921c80199a383534f95856f091ed711372fe7e46ebddc1fe5a` |
+| Shim | `e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4` |
+| Clean repeats CSV | `306374f644c1ad68ded59bc8bc7ad9a6f4602d3a582f22027bf960f5ce5ce214` |
+| 862-file manifest | `32680479d970ff854310b1cd952cc466c70150f66e37a90210abfde84b39819b` |
 
 ### Native crun diagnostics and local subPath recovery
 

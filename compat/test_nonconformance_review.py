@@ -158,6 +158,14 @@ class RegressionReview(unittest.TestCase):
         self.assertEqual({int(c["id"]) for c in cases}, original.keys())
         self.assertEqual({c["outcome"] for c in cases}, {"passed"})
         self.assertEqual(sum(c["priority"] == "P0" and c["outcome"] == "passed" for c in cases), 39)
+        kvm = [a for a in attempts if a["revision"] == "bb144290" and a["outcome"] == "repeat"]
+        self.assertCountEqual([int(a["id"]) for a in kvm], original.keys())
+        self.assertEqual({a["platform"] for a in kvm}, {"linux-amd64"})
+        self.assertEqual({a["seed"] for a in kvm}, {"137003"})
+        self.assertEqual(len({a["build_sha256"] for a in kvm}), 1)
+        self.assertEqual(len({a["junit_sha256"] for a in kvm}), 14)
+        self.assertEqual(len({(a["batch"], a["junit_sha256"]) for a in kvm}), 14)
+        self.assertEqual({a["platform"] for a in attempts if a["outcome"] == "passed"}, {"linux-arm64"})
         for a in attempts:
             i = int(a["id"])
             self.assertIn(i, original)
