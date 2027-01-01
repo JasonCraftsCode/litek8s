@@ -175,3 +175,61 @@ fn iscsi_sysfs_checks_portal_iqn_and_interface() -> Result<()> {
     assert_eq!(endpoint().current(sys)?, None);
     Ok(())
 }
+
+#[test]
+fn iscsi_lost_transport_only_allows_logout_of_exact_owner() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let sys = root.path();
+    let s = sys.join("class/iscsi_session/session7");
+    let c = sys.join("class/iscsi_connection/connection7:0");
+    fs::create_dir_all(&s)?;
+    fs::create_dir_all(&c)?;
+    let ep = endpoint();
+    fs::write(s.join("targetname"), &ep.iqn)?;
+    fs::write(s.join("ifacename"), "default")?;
+    fs::write(s.join("state"), "LOGGED_IN")?;
+    fs::write(c.join("address"), "192.0.2.2")?;
+    fs::write(c.join("port"), "3260")?;
+    let owner = ep.current(sys)?.unwrap();
+    fs::remove_file(c.join("address"))?;
+    fs::remove_file(c.join("port"))?;
+    fs::write(s.join("state"), "FAILED")?;
+    assert!(ep.lookup(sys, Some(&owner)).is_err());
+    fs::write(c.join("persistent_address"), "192.0.2.2")?;
+    fs::write(c.join("persistent_port"), "3260")?;
+    for state in ["FAILED", "FREE"] {
+        fs::write(s.join("state"), state)?;
+        assert!(ep.current(sys).is_err());
+        assert_eq!(ep.lookup(sys, Some(&owner))?.as_ref(), Some(&owner));
+    }
+    for stale in [
+        Identity {
+            sid: 8,
+            ..owner.clone()
+        },
+        Identity {
+            boot: "previous".into(),
+            ..owner.clone()
+        },
+        Identity {
+            inode: owner.inode + 1,
+            ..owner.clone()
+        },
+    ] {
+        assert!(ep.lookup(sys, Some(&stale)).is_err());
+    }
+    for (field, value) in [
+        (s.join("state"), "UNKNOWN"),
+        (s.join("ifacename"), "other"),
+        (c.join("persistent_address"), "192.0.2.3"),
+        (c.join("persistent_port"), "3261"),
+    ] {
+        let original = fs::read(&field)?;
+        fs::write(&field, value)?;
+        assert!(ep.lookup(sys, Some(&owner)).is_err());
+        fs::write(field, original)?;
+    }
+    fs::write(s.join("targetname"), "iqn.2026-01.example:other")?;
+    assert_eq!(ep.lookup(sys, Some(&owner))?, None);
+    Ok(())
+}

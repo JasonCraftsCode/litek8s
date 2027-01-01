@@ -50,6 +50,10 @@ impl Endpoint {
     }
 
     pub(super) fn current(&self, sys: &Path) -> Result<Option<Identity>> {
+        self.lookup(sys, None)
+    }
+
+    fn lookup(&self, sys: &Path, retiring: Option<&Identity>) -> Result<Option<Identity>> {
         let mut found = None;
         for entry in sys
             .join("class/iscsi_session")
@@ -68,19 +72,29 @@ impl Endpoint {
                 .context("invalid iSCSI session")?
                 .parse()?;
             let conn = sys.join(format!("class/iscsi_connection/connection{sid}:0"));
-            ensure!(
-                found.is_none()
-                    && attr(&dir, "ifacename")? == "default"
-                    && attr(&dir, "state")? == "LOGGED_IN"
-                    && attr(&conn, "address")? == self.portal.ip().to_string()
-                    && attr(&conn, "port")? == self.portal.port().to_string(),
-                "ambiguous or unavailable iSCSI transport"
-            );
-            found = Some(Identity {
+            let id = Identity {
                 sid,
                 boot: attr(Path::new("/proc/sys/kernel/random"), "boot_id")?,
                 inode: dir.metadata()?.ino(),
-            });
+            };
+            // After target loss the live socket can disappear before the last
+            // unmount. Only the journaled session may use its persistent
+            // portal, and only for logout. Never publish a failed transport.
+            let (address, port) = match attr(&dir, "state")?.as_str() {
+                "LOGGED_IN" => ("address", "port"),
+                "FAILED" | "FREE" if retiring == Some(&id) => {
+                    ("persistent_address", "persistent_port")
+                }
+                _ => bail!("unavailable iSCSI transport"),
+            };
+            ensure!(
+                found.is_none()
+                    && attr(&dir, "ifacename")? == "default"
+                    && attr(&conn, address)? == self.portal.ip().to_string()
+                    && attr(&conn, port)? == self.portal.port().to_string(),
+                "ambiguous or unavailable iSCSI transport"
+            );
+            found = Some(id);
         }
         Ok(found)
     }
@@ -95,10 +109,10 @@ impl Endpoint {
     }
 
     fn logout(&self, id: &Identity) -> Result<()> {
-        if self.current(Path::new("/sys"))?.as_ref() == Some(id) {
+        if self.lookup(Path::new("/sys"), Some(id))?.as_ref() == Some(id) {
             admin(&["-m", "session", "-r", &id.sid.to_string(), "--logout"])?;
             ensure!(
-                self.current(Path::new("/sys"))?.as_ref() != Some(id),
+                self.lookup(Path::new("/sys"), Some(id))?.as_ref() != Some(id),
                 "iSCSI logout incomplete"
             );
         }
