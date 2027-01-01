@@ -324,12 +324,19 @@ puede contener
   y solicita `volumeDevices`. El agente nunca formatea ni monta este LUN.
   La vinculación y los volúmenes declarados sin usar no inician sesiones.
 
-Conserva el directorio del nodo al reiniciar el agente. Si desaparece la
-sesión, cambia su identidad o se interrumpe el inicio antes de guardar el
-registro, detén los consumidores y revisa la sesión, los montajes y los
-usuarios de los dispositivos antes de recuperarlos manualmente. El agente
-rechaza sesiones desconocidas. Nunca cierres una sesión solo por el nombre
-del destino. Retirar el permiso no revoca el acceso existente. Espera la
+Conserva el directorio del nodo al reiniciar el agente. Si se pierde el
+destino, el agente aún puede cerrar la sesión fallida cuando termine el
+último consumidor y se liberen todos los montajes y dispositivos. Deben
+coincidir los identificadores de arranque y sesión, el inodo de sysfs,
+el IQN, la interfaz y el portal persistente. Una conexión fallida no
+puede atender a un Pod nuevo.
+
+Si desaparece la sesión, cambia su identidad o se interrumpe el inicio
+antes de guardar el registro, detén los consumidores y revisa la sesión,
+los montajes y los usuarios de los dispositivos antes de recuperarlos
+manualmente. El agente rechaza sesiones desconocidas. Nunca cierres
+una sesión solo por el nombre del destino.
+Retirar el permiso no revoca el acceso existente. Espera la
 limpieza de los Pods y el cierre final antes de reasignar los LUN o borrar
 registros.
 

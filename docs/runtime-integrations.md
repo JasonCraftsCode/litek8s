@@ -304,10 +304,16 @@ root-owned mode 0600 file named `<iqn>-<lun>.json`. For example,
   request `volumeDevices`. The agent never formats or mounts this LUN.
   Binding and unused volume declarations do not trigger login.
 
-Keep the node directory across worker restarts. If a session disappears,
-its identity changes, or a crash interrupts login before the journal is
-durable, stop consumers and inspect the session, mounts and device users
-before manual recovery. The worker refuses to adopt an unknown session.
+Keep the node directory across worker restarts. After target loss the
+worker can still log out a failed session once the last consumer exits
+and all mounts and devices are released. The boot ID, session ID, sysfs
+inode, IQN, interface and persistent portal must still match. A failed
+connection cannot serve a new Pod.
+
+If a session disappears, its identity changes, or a crash interrupts
+login before the journal is durable, stop consumers and inspect the
+session, mounts and device users before manual recovery. The worker
+refuses to adopt an unknown session.
 Never log out by target name alone. Removing a grant does not revoke
 existing access. Wait for Pod cleanup and final logout before changing
 assignments or deleting node records.
