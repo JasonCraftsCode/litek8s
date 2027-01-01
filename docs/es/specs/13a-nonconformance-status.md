@@ -7726,27 +7726,91 @@ y registros de limpieza están en `target/spec13a/iscsi-tvppfpaq`. El SHA-256
 del manifiesto de 306 archivos es
 `8b556d831cb4bb113906f0fb8b267ce160706c1c064b449266cbddb3548787e7`.
 
+### Diagnóstico de crun nativo y recuperación de subPath local
+
+El caso 2033 requiere una parada real mediante `crictl` después de que la
+prueba desmonte el enlace de subPath local. En `1fa9c9be`, tres agentes
+Linux dedicados superaron las 15 comprobaciones autenticadas de kubelet y
+las nueve llamadas a PodResources v1. El runtime CRI identificó el contenedor
+por UID de Pod. Sin embargo, `crictl` v1.37.0 también llamó a
+`ImageService/ImageFsInfo` antes de `ps` e `inspect`. Ambos comandos
+fallaron en los tres nodos. El entorno se detuvo antes de ejecutar la
+prueba original. Este control no produjo resultados JUnit ni cuenta como
+intento de la campaña.
+
+La compilación con dependencias fijadas coincidió con los 365 archivos
+fuente del paquete. El SHA-256 del binario fue
+`5a4d11734655cebbe957539c385583c455967a496ffe12d837667bd464a1a82b`.
+Los controles y registros privados de limpieza se conservan en
+`litek8s-2033.YUOzQFuw/evidence` en Fedora. Se retiraron todas las máquinas
+virtuales de esta ejecución.
+
+En `607425c0`, el agente respondió a las consultas del servicio de imágenes
+desde el almacén nativo. Los 367 archivos fuente coincidieron con el paquete
+del Mac. Pasaron tres pruebas específicas de Linux, 39 comprobaciones de CRI,
+imágenes y PodResources y 15 comprobaciones autenticadas del proxy. El entorno
+interpretó mal al principio el JSON de `crictl imagefsinfo`. Se conservan
+tanto el error como los controles corregidos.
+
+**2033 pasó con crun nativo.** [E131](../../specs/13a-local-media-plan-v1.37.3.csv)
+seleccionó solo 2033 con el [entorno de interrupción](../../specs/13a-local-media-fixtures-v1.37.3.csv).
+La prueba original sin cambios de Kubernetes v1.37.3 usó el proveedor local,
+la semilla 137003 y un proceso en la fase paralela. El controlador, la fase y
+el verificador finalizaron con código 0. JUnit registró un éxito en 40,34
+segundos, sin fallos, omisiones ni casos ausentes. El [registro de intentos](../../../compat/nonconformance-local-media-attempts-v1.37.3.csv)
+conserva los hashes del binario y de JUnit y los dos fallos anteriores.
+
+Tres agentes Fedora 45 en KVM usaron crun 1.29.1, SELinux en modo obligatorio
+y `crictl` v1.37.0. En lk3, el dispositivo loop vacío de 20 MiB asignado en
+un disco temporal dedicado (7:0, secuencia de disco 10) recibió el UUID ext4
+`4154a1b7-b7fd-4365-86da-b33c4e6eae40`. El observador registró el desmontaje
+de subPath, una parada real mediante `crictl stop`, la recuperación del montaje
+y un contenedor nuevo en estado Ready en el mismo Pod con un reinicio. El
+volumen principal siguió montado. Ambos procesos vieron el inodo 13. El
+directorio estaba vacío, por lo que la prueba solo verifica su identidad.
+La lectura anterior del marcador sigue siendo un control independiente.
+
+El [registro de casos](../../../compat/nonconformance-local-media-v1.37.3.csv)
+suma 44 éxitos de 45, incluidos los 34 P0. Esta ejecución añadió un éxito y
+no repitió los 43 anteriores. El caso 2585 sigue sin ejecutarse hasta que se
+pueda demostrar una ampliación segura del mismo dispositivo montado.
+
+El registro privado de Fedora `litek8s-cri.7vxhTxpP/evidence` conserva el
+entorno, las comprobaciones, JUnit, la traza de recuperación y la limpieza.
+Se retiraron las cuatro máquinas virtuales, dispositivos loop, montajes,
+asignaciones, registros, discos temporales, claves, túnel, réplica y hub.
+Ambas compilaciones usaron el mismo shim.
+
+| Artefacto | SHA-256 |
+| --- | --- |
+| `607425c0` · git archive (.tar.gz) | `c051d37408cfbfe4694dc02acda3f7ea1a0f1bbb0d459bf8eba096dfbc8224d4` |
+| `src/` · contenido en orden de archivo | `3b6f2d47a6a15140481a547014bb307f96fe26dc62a600de1dd314c4bd512721` |
+| crun shim | `9c4193d42a6dc7795d019744f8fd23a01086159333abe607a0ff9769057a8c87` |
+| busybox:1.37.0-2 · repo digest | `690925c6f3493b235eb590113f8c481564dcd4f1962cf7d5b321f185980721ef` |
+| agnhost:2.66.1 · repo digest | `6e2eef87d0dc77e070a7549bc5fdfa290c0fefe3359eb33c2ad1eda692fe66a4` |
+| evidence/SHA256SUMS | `bef27497f77cc04b75b485971936218ce36e085ff8cde018ed01ec2be6fcbfb4` |
+
 ### Punto de control
 
-**1.754 candidatos de litek8s, 5 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos sin clasificar.**
-De los 945 éxitos de la campaña, 113 coinciden con los 861
+**1.755 candidatos de litek8s, 4 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos sin clasificar.**
+De los 946 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
-casos iniciales, 787 tienen éxitos nuevos y 990 una decisión de alcance.
+casos iniciales, 788 tienen éxitos nuevos y 989 una decisión de alcance.
 Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 
 | Casos pendientes al inicio | Casos |
 | --- | ---: |
-| Éxitos nuevos | 787 |
+| Éxitos nuevos | 788 |
 | Falta el entorno o la plataforma | 636 |
-| Capacidad no admitida | 45 |
+| Capacidad no admitida | 44 |
 | Combinación excluida | 168 |
 | Función opcional desactivada de forma predeterminada | 89 |
 | Falta un componente | 37 |
 | Legado, omisión incondicional o API retirada | 15 |
 | **Total** | **1.777** |
 
-De las 990 decisiones de alcance, 985 siguen confirmadas. Continúan en revisión
-2 casos de PV locales nativos, 2 casos NFS y el
+De las 989 decisiones de alcance, 985 siguen confirmadas. Continúan en revisión
+1 caso de PV local nativo, 2 casos NFS y el
 [1011](#limpieza-de-dispositivos-ante-fallos-parciales), pendiente de que
 una reserva independiente sobreviva a la eliminación forzada.
 
@@ -7759,11 +7823,11 @@ Estas comprobaciones no certifican la versión final.
 | Ruta | Con éxito | Sin éxito | Total |
 | --- | ---: | ---: | ---: |
 | Integrada | 1.133 | 45 | 1.178 |
-| Ampliada | 621 | 23 | 644 |
-| Subtotal planificado | 1.754 | 68 | 1.822 |
-| Revisión | 0 | 922 | 922 |
+| Ampliada | 622 | 23 | 645 |
+| Subtotal planificado | 1.755 | 68 | 1.823 |
+| Revisión | 0 | 921 | 921 |
 
-De los 1.219 casos reabiertos, 407 tienen nuevos éxitos (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones, 29 E-SEL, 1 E-CSI-CRI, 4 E-CSI-restart, 28 E-local-restart, 8 E-NFS-restart, 4 E-iSCSI-restart, 11 E-SEL-metrics, 3 E-SEL-status, 102 de NFS nativo, 43 de PV locales nativos. 61 de iSCSI nativo).
+De los 1.219 casos reabiertos, 408 tienen nuevos éxitos (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones, 29 E-SEL, 1 E-CSI-CRI, 4 E-CSI-restart, 28 E-local-restart, 8 E-NFS-restart, 4 E-iSCSI-restart, 11 E-SEL-metrics, 3 E-SEL-status, 102 de NFS nativo, 44 de PV locales nativos, 61 de iSCSI nativo).
 De los 31 fallos P0, solo 1011 sigue en revisión. Los 23 casos B18 previamente
 abiertos cuentan con éxitos integrados verificados en `300eaf6d`.
 

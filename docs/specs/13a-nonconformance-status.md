@@ -7209,27 +7209,85 @@ Private reports, publication traces, controls and teardown logs are under
 `target/spec13a/iscsi-tvppfpaq`. The 306-file checksum manifest hashes to
 `8b556d831cb4bb113906f0fb8b267ce160706c1c064b449266cbddb3548787e7`.
 
+### Native crun diagnostics and local subPath recovery
+
+Case 2033 needs a real `crictl` stop after the test detaches the local
+subPath bind. On `1fa9c9be`, three dedicated Linux workers passed all 15
+authenticated kubelet checks and nine PodResources v1 calls. The CRI
+runtime listed the container by Pod UID. However, `crictl` v1.37.0 also
+called `ImageService/ImageFsInfo` before `ps` and `inspect`. Both commands
+failed on all three nodes. The fixture stopped before running the upstream
+test, so this control produced no JUnit result or campaign attempt.
+
+The locked build matched all 365 archived source files. The binary SHA-256
+was `5a4d11734655cebbe957539c385583c455967a496ffe12d837667bd464a1a82b`.
+Private controls and teardown records remain in
+`litek8s-2033.YUOzQFuw/evidence` on Fedora. All owned guests were removed.
+
+On `607425c0` the worker answered image-service reads from its native
+store. All 367 source files matched the Mac archive. Three focused Linux
+tests, 39 CRI, image and PodResources checks and 15 authenticated proxy
+checks passed. The fixture initially parsed the `crictl imagefsinfo` JSON
+incorrectly. The evidence retains that error and the corrected controls.
+
+**2033 passed on native crun.** [E131](13a-local-media-plan-v1.37.3.csv)
+selected only 2033 using the [disruption fixture](13a-local-media-fixtures-v1.37.3.csv).
+The unmodified Kubernetes v1.37.3 test ran with provider local, seed
+137003 and one parallel worker. Driver, phase and checker exited 0.
+JUnit recorded one pass in 40.34 seconds with no failures, skips or missing
+cases. The [attempt log](../../compat/nonconformance-local-media-attempts-v1.37.3.csv)
+retains the build and JUnit hashes and both earlier failures.
+
+Three Fedora 45 KVM workers used crun 1.29.1, enforcing SELinux and
+`crictl` v1.37.0. On lk3, the assigned 20 MiB blank loop on dedicated
+scratch (7:0, disk sequence 10) received ext4 UUID
+`4154a1b7-b7fd-4365-86da-b33c4e6eae40`. The observer saw the subPath
+detach, a real `crictl stop`, the bind return and a new Ready container
+in the same Pod with one restart. The parent remained mounted. Both
+processes saw directory inode 13. The directory was empty, so this run
+only verifies directory identity. The earlier marker readback remains
+a separate control.
+
+The [case ledger](../../compat/nonconformance-local-media-v1.37.3.csv)
+now has 44 passes out of 45, including all 34 P0 cases. This run added
+one pass and did not replay the previous 43. Case 2585 remains unrun
+pending proof of safe expansion on the same mounted device.
+
+The private Fedora record `litek8s-cri.7vxhTxpP/evidence` retains the
+fixture, checks, JUnit, recovery trace and teardown. All four VMs, loops,
+mounts, mappings, registrations, overlays, keys, tunnel, mirror and hub
+were removed. Both builds used the same shim.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| `607425c0` · git archive (.tar.gz) | `c051d37408cfbfe4694dc02acda3f7ea1a0f1bbb0d459bf8eba096dfbc8224d4` |
+| `src/` · file contents in archive order | `3b6f2d47a6a15140481a547014bb307f96fe26dc62a600de1dd314c4bd512721` |
+| crun shim | `9c4193d42a6dc7795d019744f8fd23a01086159333abe607a0ff9769057a8c87` |
+| busybox:1.37.0-2 · repo digest | `690925c6f3493b235eb590113f8c481564dcd4f1962cf7d5b321f185980721ef` |
+| agnhost:2.66.1 · repo digest | `6e2eef87d0dc77e070a7549bc5fdfa290c0fefe3359eb33c2ad1eda692fe66a4` |
+| evidence/SHA256SUMS | `bef27497f77cc04b75b485971936218ce36e085ff8cde018ed01ec2be6fcbfb4` |
+
 ### Checkpoint
 
-**1,754 litek8s candidates, 5 active reviews, 0 exclusions awaiting confirmation and 0 unclassified cases.**
-Of 945 campaign passes, 113 overlap the 861 credited
+**1,755 litek8s candidates, 4 active reviews, 0 exclusions awaiting confirmation and 0 unclassified cases.**
+Of 946 campaign passes, 113 overlap the 861 credited
 [historical passes](../../compat/NONCONFORMANCE.md). Of the original
-1,777 cases, 787 have new passes and 990 have scope decisions.
+1,777 cases, 788 have new passes and 989 have scope decisions.
 These figures span revisions. No full sweep ran.
 
 | Original backlog | Cases |
 | --- | ---: |
-| New passes | 787 |
+| New passes | 788 |
 | Missing fixture or platform | 636 |
-| Unsupported capability | 45 |
+| Unsupported capability | 44 |
 | Excluded combination | 168 |
 | Optional feature disabled by default | 89 |
 | Missing component | 37 |
 | Legacy, unconditional skip or removed API | 15 |
 | **Total** | **1,777** |
 
-Of the 990 scope decisions, 985 remain confirmed. The 5 active reviews cover
-2 native local PV cases, 2 NFS cases and
+Of the 989 scope decisions, 985 remain confirmed. The 4 active reviews cover
+1 native local PV case, 2 NFS cases and
 [1011](#device-cleanup-under-partial-failure) pending an
 independent reservation that survives force-deletion.
 
@@ -7241,11 +7299,11 @@ all 159 cached reports. These checks do not certify the release build.
 | Route | With a pass | Without a pass | Total |
 | --- | ---: | ---: | ---: |
 | Bundled | 1,133 | 45 | 1,178 |
-| Extended | 621 | 23 | 644 |
-| Planned subtotal | 1,754 | 68 | 1,822 |
-| Review | 0 | 922 | 922 |
+| Extended | 622 | 23 | 645 |
+| Planned subtotal | 1,755 | 68 | 1,823 |
+| Review | 0 | 921 | 921 |
 
-Of 1,219 reopened cases, 407 have new passes (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones, 29 E-SEL, 1 E-CSI-CRI, 4 E-CSI-restart, 28 E-local-restart, 8 E-NFS-restart, 4 E-iSCSI-restart, 11 E-SEL-metrics, 3 E-SEL-status, 102 native NFS, 43 native local, 61 native iSCSI).
+Of 1,219 reopened cases, 408 have new passes (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones, 29 E-SEL, 1 E-CSI-CRI, 4 E-CSI-restart, 28 E-local-restart, 8 E-NFS-restart, 4 E-iSCSI-restart, 11 E-SEL-metrics, 3 E-SEL-status, 102 native NFS, 44 native local, 61 native iSCSI).
 Only 1011 remains under review among the 31 P0 failures. All 23 previously open B18
 cases have verified bundled passes on `300eaf6d`.
 

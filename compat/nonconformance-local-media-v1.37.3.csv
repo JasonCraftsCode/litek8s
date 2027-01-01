@@ -12,7 +12,7 @@ id,priority,fixture,outcome,attempts,pass_revision
 2030,P0,E-local-blank,passed,3,eb0a37fa
 2031,P0,E-local-blank,passed,3,eb0a37fa
 2032,P0,E-local-blank,passed,3,eb0a37fa
-2033,P1,E-local-blank-disruption,failed,2,
+2033,P1,E-local-blank-disruption,passed,3,607425c0
 2034,P1,E-local-blank,passed,2,eb0a37fa
 2035,P0,E-local-blank,passed,2,eb0a37fa
 2036,P1,E-local-blank,passed,2,eb0a37fa

@@ -207,9 +207,9 @@ class RegressionReview(unittest.TestCase):
                  if r["area"] == "Local volumes"}
         cases = review.read("local-media")
         self.assertEqual(len(cases), 45)
-        self.assertEqual({int(c["id"]) for c in cases if c["outcome"] == "failed"}, {2033})
+        self.assertFalse(any(c["outcome"] == "failed" for c in cases))
         self.assertEqual({int(c["id"]) for c in cases if c["outcome"] == "unrun"}, {2585})
-        self.assertEqual(sum(c["outcome"] == "passed" for c in cases), 43)
+        self.assertEqual(sum(c["outcome"] == "passed" for c in cases), 44)
         self.assertEqual(sum(c["outcome"] == "passed" and c["priority"] == "P0" for c in cases), 34)
         self.assertEqual({int(c["id"]) for c in cases}, set(local))
         catalog = review.read("catalog")
@@ -246,6 +246,8 @@ class RegressionReview(unittest.TestCase):
         self.assertEqual([a["outcome"] for a in attempts if a["id"] == "2027"][:2],
                          ["failed", "passed"])
 
+        self.assertEqual([(a["revision"], a["outcome"]) for a in attempts if a["id"] == "2033"],
+                         [("eb0a37fa", "failed"), ("479279bc", "failed"), ("607425c0", "passed")])
         replay = [a for a in attempts if a["revision"] == "479279bc"]
         self.assertEqual(len(replay), 56)
         self.assertEqual(len({a["junit_sha256"] for a in replay}), 15)
@@ -269,7 +271,7 @@ class RegressionReview(unittest.TestCase):
             fixtures = list(csv.DictReader(source))
         self.assertEqual({r["config"] for r in fixtures}, {r["config"] for r in plan})
         credited = [r for r in review.review() if r["pass_config"] in {f["config"] for f in fixtures}]
-        self.assertEqual(len(credited), 43)
+        self.assertEqual(len(credited), 44)
         self.assertEqual(review.filter_plan(plan, credited, "candidate"), plan)
 
     def test_native_nfs_replays_preserve_scope_and_distinct_attempts(self):
