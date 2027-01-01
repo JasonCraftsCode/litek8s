@@ -7765,10 +7765,17 @@ perdió la conexión. Un administrador comprobó la propiedad y la ausencia
 de usuarios del dispositivo antes de cerrar la sesión 22. El agente
 borró su registro. Los 19 casos pasaron en lotes menores con limpieza
 completa, incluido 1941 por separado. La traza no permite atribuir el
-fallo a un caso concreto. Tampoco se acreditaron cuatro observaciones
-interrumpidas del piloto ni un fallo de arranque por SSH. Después, la
-revisión `4c5682a8` separó el cierre de una sesión propia fallida de la
-comprobación de conexión activa necesaria para publicar el volumen.
+fallo a un caso concreto.
+
+La auditoría volvió a comprobar los 862 archivos y ejecutó el verificador
+sobre tres informes excluidos. Los 23 casos pasaron el verificador, pero
+siguen sin acreditarse. Los 19 de `kvm-inline-path` requirieron limpieza
+manual. En 1955, 1957, 1994 y 1996 se perdieron los códigos de salida del
+ejecutor y se dejaron vacíos esos campos. En `kvm-static-path` falló la
+redirección SSH antes de generar JUnit. El ejecutor y el verificador
+terminaron con código 1 y la limpieza con código 0. No se añadió ninguna
+fila por ese fallo. Entre ambas arquitecturas, los 153 intentos incluyen
+61 primeros éxitos, 65 repeticiones, dos fallos y 25 resultados sin verificar.
 
 Los informes privados de Fedora están en `/var/tmp/lk-iscsi.HRkXlO9Z/evidence`.
 El manifiesto de la exportación del Mac y el CSV de repeticiones limpias
@@ -7789,6 +7796,44 @@ sesiones de la ejecución.
 | Shim | `e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4` |
 | CSV de repeticiones limpias | `306374f644c1ad68ded59bc8bc7ad9a6f4602d3a582f22027bf960f5ce5ce214` |
 | Manifiesto de 862 archivos | `32680479d970ff854310b1cd952cc466c70150f66e37a90210abfde84b39819b` |
+
+#### Limpieza tras perder el destino
+
+La revisión `4c5682a8` permite cerrar la sesión exacta registrada tras
+perder la conexión. La publicación sigue exigiendo una conexión activa.
+Fedora verificó las 4005 entradas del paquete antes y después de las
+pruebas. La compilación musl con dependencias fijadas superó las 13
+pruebas específicas. El invitado KVM aislado usó Fedora Cloud 45-1.4,
+SELinux en modo obligatorio, crun 1.29.1, open-iscsi 6.2.1.12, una vCPU,
+512 MiB de RAM y dos discos de 8 GiB. LIO solo aceptó conexiones por
+la interfaz de bucle local.
+
+En dos pruebas de interrupción, el invitado retiró el destino antes de
+eliminar el Pod de bloques.
+Desaparecieron la dirección y el puerto activos. Seguían coincidiendo
+los identificadores de arranque y sesión, el inodo y el portal persistente.
+El agente con PID 1698 ejecutó iscsiadm y eliminó la sesión, el registro,
+las referencias del Pod y las asignaciones mientras el destino seguía
+ausente. La limpieza tardó 4,463 segundos para la sesión 2 en estado
+`FREE` y 3,875 segundos para la sesión 3 en estado `FAILED`. La sesión 4
+se cerró normalmente.
+
+Dos Pods de reemplazo leyeron los bytes originales. El dispositivo siguió
+en 8:16 mientras su número de secuencia pasó de 9 a 10 y a 11. Una sesión
+ajena conservó el identificador 1 y el inodo 32943 durante 30 observaciones
+y siete lecturas directas. Este control verificó la corrección del cierre
+sin sumar éxitos a la campaña. No reprodujo el solapamiento que causó
+`EBUSY` en el sistema de archivos. Se retiraron todos los recursos del
+invitado. Las pruebas privadas se conservan en
+`/var/tmp/lk-iscsi.vdJO9QrE/evidence` en Fedora y
+`target/spec13a/iscsi-loss-4c5682a8` en el Mac.
+
+| Control de limpieza | SHA-256 |
+| --- | --- |
+| Paquete Git | `4d3d3b7d51165629dc97ed2e6f48ccfe11f9fb5d958a39ee56df8da53ae2b459` |
+| Ejecutable en uso | `279a06cd0e52a0ff6b0a0e9178e6dcf46e078c28d759a1cc44d79f2408d3f88f` |
+| CSV de intentos excluidos | `e433445c3395bc440d1b4f7cedebccbe34ed9b4b5e5dbd5a0dfd424bf0c02e14` |
+| Manifiesto de 74 archivos | `fb44e027404dbd44adc313802d0a1eee767c6e8928b3d2fe2849603f210ade74` |
 
 ### Diagnóstico de crun nativo y recuperación de subPath local
 

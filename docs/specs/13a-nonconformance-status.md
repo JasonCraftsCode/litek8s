@@ -7240,10 +7240,16 @@ An earlier 19-case inline batch passed upstream but failed cleanup. A busy
 unmount preceded transport loss. An administrator verified ownership and
 absence of device users before logging out session 22. The worker then
 cleared its journal. All 19 ran cleanly in smaller batches, including 1941
-alone. The trace cannot attribute the failure to a specific case. Four
-interrupted pilot observations and an SSH bootstrap failure also earned
-no credit. Revision `4c5682a8` subsequently separated logout of an owned
-failed session from the live transport check required for publication.
+alone. The trace cannot attribute the failure to a specific case.
+
+The audit rechecked all 862 files and replayed the checker on three
+excluded reports. All 23 cases passed the checker but remain unverified.
+The 19 in `kvm-inline-path` needed manual cleanup. For 1955, 1957, 1994
+and 1996 the driver exits were lost, so their fields are empty. An SSH
+forwarding failure in `kvm-static-path` preceded JUnit generation. The
+driver and checker exited 1 and cleanup exited 0. It adds no case row.
+Across both architectures the 153 attempts comprise 61 first passes,
+65 repeats, two failures and 25 unverified results.
 
 The private Fedora reports are in `/var/tmp/lk-iscsi.HRkXlO9Z/evidence`.
 The Mac export manifest and clean repeat CSV are under
@@ -7263,6 +7269,38 @@ tunnels, credentials, grants, node records, targets and sessions.
 | Shim | `e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4` |
 | Clean repeats CSV | `306374f644c1ad68ded59bc8bc7ad9a6f4602d3a582f22027bf960f5ce5ce214` |
 | 862-file manifest | `32680479d970ff854310b1cd952cc466c70150f66e37a90210abfde84b39819b` |
+
+#### Cleanup after target loss
+
+Revision `4c5682a8` allows logout of the exact recorded session after
+transport loss. Publication still requires a live connection. Fedora
+verified all 4,005 archive entries before and after testing. The locked
+musl build passed all 13 focused tests. The isolated KVM guest used
+Fedora Cloud 45-1.4, SELinux enforcing, crun 1.29.1, open-iscsi 6.2.1.12,
+one vCPU, 512 MiB RAM and two 8 GiB disks. LIO was limited to loopback.
+
+In two outage tests the guest removed the target before deleting the
+raw block Pod. The live address and port disappeared. The boot ID,
+session ID, inode and persistent portal still matched. Worker PID 1698
+ran iscsiadm and cleared the session, journal, Pod references and mappings
+while the target was absent. Cleanup took 4.463 seconds for session 2 in
+`FREE` and 3.875 seconds for session 3 in `FAILED`. Session 4 closed normally.
+
+Two replacement Pods read the original bytes. The device stayed at 8:16
+while disk sequence numbers advanced from 9 to 10 to 11. An unrelated
+session retained ID 1 and inode 32943 across 30 observations and seven
+direct reads. This control verified the logout fix and earned no upstream
+credit. It did not reproduce the earlier filesystem `EBUSY` overlap.
+All guest resources were removed. Private evidence remains under
+`/var/tmp/lk-iscsi.vdJO9QrE/evidence` on Fedora and
+`target/spec13a/iscsi-loss-4c5682a8` on the Mac.
+
+| Cleanup control | SHA-256 |
+| --- | --- |
+| Git archive | `4d3d3b7d51165629dc97ed2e6f48ccfe11f9fb5d958a39ee56df8da53ae2b459` |
+| Running executable | `279a06cd0e52a0ff6b0a0e9178e6dcf46e078c28d759a1cc44d79f2408d3f88f` |
+| Excluded attempts CSV | `e433445c3395bc440d1b4f7cedebccbe34ed9b4b5e5dbd5a0dfd424bf0c02e14` |
+| 74-file manifest | `fb44e027404dbd44adc313802d0a1eee767c6e8928b3d2fe2849603f210ade74` |
 
 ### Native crun diagnostics and local subPath recovery
 

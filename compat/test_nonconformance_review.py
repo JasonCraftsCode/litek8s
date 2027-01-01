@@ -194,6 +194,21 @@ class RegressionReview(unittest.TestCase):
             if i in (1955, 1957):
                 self.assertEqual(records[0]["outcome"], "failed")
 
+    def test_iscsi_green_junit_without_driver_or_automatic_cleanup_stays_unverified(self):
+        attempts = review.read("iscsi-attempts")
+        excluded = [a for a in attempts if a["batch"] in ("kvm-inline", "kvm-static", "kvm-inline-path")]
+        pilots = {1955, 1957, 1994, 1996}
+        manual_logout = {*range(1934, 1939), *range(1940, 1950), 1952, 1953, 1954, 1956}
+        self.assertCountEqual([int(a["id"]) for a in excluded], pilots | manual_logout)
+        self.assertEqual(len({a["junit_sha256"] for a in excluded}), 3)
+        for a in excluded:
+            self.assertEqual(a["outcome"], "unverified")
+            self.assertEqual(a["driver"], "" if int(a["id"]) in pilots else "0")
+            self.assertEqual(a["checker"], "0")
+            self.assertGreater(float(a["seconds"]), 0)
+        credited = {a["junit_sha256"] for a in attempts if a["outcome"] in ("passed", "repeat")}
+        self.assertTrue(credited.isdisjoint(a["junit_sha256"] for a in excluded))
+
     def test_native_iscsi_plan_matches_first_pass_fixtures(self):
         specs = Path(__file__).resolve().parents[1] / "docs" / "specs"
         with (specs / "13a-iscsi-plan-v1.37.3.csv").open(newline="") as source:
